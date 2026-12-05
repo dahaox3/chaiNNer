@@ -8,6 +8,7 @@ import socket
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from ipaddress import IPv4Interface
 from unittest.mock import Mock
 
 import numpy as np
@@ -26,6 +27,7 @@ from nodes.impl.comicread import (
     ImageService,
     decode_image,
     encode_image,
+    lan_interface,
     return_image,
 )
 from process import (
@@ -88,6 +90,72 @@ def upload(service, data=None, identifier=None, priority=0):
         },
         data={"request_id": identifier or uuid.uuid4().hex, "priority": priority},
     )
+
+
+def test_optional_lan_listener_reuses_local_work_and_keeps_the_token(tmp_path):
+    assert str(lan_interface("192.168.1.2/24")) == "192.168.1.2/24"
+    for address in ("0.0.0.0/0", "192.168.1.2/8", "8.8.8.8/24"):
+        with pytest.raises(ValueError, match="private IPv4"):
+            lan_interface(address)
+
+    # Use two loopback addresses in CI. The launch configuration separately
+    # checks that the opt-in address belongs to a private LAN.
+    service = ImageService(
+        0,
+        TOKEN,
+        tmp_path / "cache",
+        1024**2,
+        "test-pipeline",
+        context(tmp_path),
+        lan=IPv4Interface("127.0.0.2/8"),
+    )
+    try:
+        with requests.Session() as client:
+            client.trust_env = False
+            base = f"http://127.0.0.2:{service.port}/v1"
+            local = f"http://127.0.0.1:{service.port}/v1"
+            assert client.get(local + "/status", timeout=2).status_code == 401
+            status = client.get(base + "/status", timeout=2)
+            assert status.json() == api(service, "/status").json()
+            assert "Access-Control-Allow-Origin" not in status.headers
+            for headers in (
+                {"Host": "unrelated.test"},
+                {"Origin": "https://unrelated.test"},
+            ):
+                response = client.get(base + "/status", headers=headers, timeout=2)
+                assert response.status_code == 403
+                assert "Access-Control-Allow-Origin" not in response.headers
+            origin = "chrome-extension://abcdefghijklmnop"
+            preflight = client.options(
+                base + "/jobs", headers={"Origin": origin}, timeout=2
+            )
+            assert preflight.headers["Access-Control-Allow-Origin"] == origin
+            assert client.delete(base + "/cache", timeout=2).status_code == 403
+            identifier = uuid.uuid4().hex
+            submitted = client.post(
+                base + "/jobs",
+                params={"request_id": identifier},
+                headers={"Content-Type": "application/octet-stream", "Origin": origin},
+                data=image_bytes(),
+                timeout=2,
+            )
+            assert submitted.json()["state"] == "queued"
+            image, request_id = service.next_image()
+            return_image(image, request_id)
+            result = client.get(base + f"/jobs/{identifier}/result", timeout=2)
+            assert result.content == image_bytes()
+            shared = upload(service).json()
+            assert shared["state"] == "ready"
+            assert (
+                api(service, f"/jobs/{shared['id']}/result").content == result.content
+            )
+            assert client.delete(base + f"/jobs/{identifier}", timeout=2).ok
+            assert api(service, f"/jobs/{shared['id']}", "DELETE").ok
+            assert upload(service).json()["cached"]
+    finally:
+        service.close()
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.2", service.port), timeout=0.2)
 
 
 def test_http_auth_validation_and_roundtrip(service):

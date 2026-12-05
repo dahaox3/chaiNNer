@@ -23,10 +23,30 @@ Exactly one receiver, one return node and no other iterators are supported in a
 service workflow. Ordinary finite batch workflows keep their existing behavior.
 The service workflow occupies the main executor while serving.
 
+## Same-subnet access
+
+To share the workflow over a trusted LAN, set `CHAINNER_COMICREAD_LAN` to
+the host's private IPv4 address and subnet prefix, such as `192.168.1.12/24`,
+in the environment that starts chaiNNer. Run the same workflow. It opens a
+second listener on that address and the Receive Image port. Allow that TCP
+port through the host firewall for the selected interface and subnet.
+
+Install [the LAN-capable userscript](https://raw.githubusercontent.com/dahaox3/ComicReadScript/chainner-upscale/ComicRead.user.js),
+choose the chaiNNer backend and enter the host's LAN URL, such as
+`http://192.168.1.12:5004`. Devices on that subnet can submit and fetch
+jobs without configuring a token. The userscript manager must allow
+`GM_xmlhttpRequest` to the LAN IP. Model settings, priority, deduplication
+and results come from the same workflow and cache. The host still uses its
+existing loopback URL and token for local access and clearing the disk cache.
+
 ## HTTP v1
 
-All routes except OPTIONS require `Authorization: Bearer <token>`. The listener
-binds only to `127.0.0.1`; it does not expose the internal chaiNNer /run API.
+The default listener binds to `127.0.0.1` and requires
+`Authorization: Bearer <token>` for routes other than OPTIONS. The optional
+LAN listener accepts clients from the configured subnet with its literal
+IPv4 host in the request. Browser cross-origin access is limited to
+extension origins. Clearing the cache requires the authenticated loopback
+listener. Neither listener exposes the internal chaiNNer /run API.
 The bridge never accepts filesystem paths, model paths or remote image URLs.
 
 | Route | Request / response |
@@ -50,7 +70,7 @@ operation is allowed to finish and populate the disk cache after cancellation.
 New readers use a binary body when status advertises `binary_upload: true`.
 POST the original image bytes as `application/octet-stream` to
 `/v1/jobs?request_id=<id>&priority=<number>`. Both upload formats share the same
-authentication, limits, deduplication and cache keys.
+limits, deduplication and cache keys.
 
 Completed subscriptions should be DELETEd after downloading. Abandoned jobs expire
 after ten minutes. Under memory pressure the service temporarily spools

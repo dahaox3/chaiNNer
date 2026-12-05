@@ -1,4 +1,4 @@
-"""Loopback image bridge for ComicReadScript. No model-specific inference here."""
+"""ComicReadScript image bridge with an optional same-subnet listener."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
@@ -39,6 +40,12 @@ RESULT_MEMORY_LIMIT = 128 * 1024**2
 JOB_TTL = 600
 _SERVICES: dict[str, ImageService] = {}
 _SERVICES_LOCK = threading.Lock()
+_PRIVATE_NETWORKS = tuple(
+    IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+_EXTENSION_ORIGIN = re.compile(
+    r"(?:chrome-extension|moz-extension|safari-web-extension)://[a-zA-Z0-9-]+"
+)
 
 
 class BridgeError(Exception):
@@ -47,7 +54,7 @@ class BridgeError(Exception):
         self.status = status
 
 
-class LoopbackServer(ThreadingHTTPServer):
+class BridgeServer(ThreadingHTTPServer):
     # Windows SO_REUSEADDR can admit two live listeners on the same port.
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
@@ -56,6 +63,26 @@ class LoopbackServer(ThreadingHTTPServer):
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+
+def lan_interface(value: str) -> IPv4Interface:
+    interface = IPv4Interface(value)
+    if not any(interface.network.subnet_of(network) for network in _PRIVATE_NETWORKS):
+        raise ValueError(
+            "CHAINNER_COMICREAD_LAN must be a private IPv4 address/prefix."
+        )
+    return interface
+
+
+class LanServer(BridgeServer):
+    def __init__(
+        self, interface: IPv4Interface, port: int, handler: type[BaseHTTPRequestHandler]
+    ):
+        self.network = interface.network
+        super().__init__((str(interface.ip), port), handler)
+
+    def verify_request(self, request: socket.socket, client_address: tuple[str, int]):
+        return IPv4Address(client_address[0]) in self.network
 
 
 def decode_image(data: bytes) -> np.ndarray:
@@ -218,6 +245,8 @@ class ImageService:
         limit: int,
         fingerprint: str,
         context: NodeContext,
+        *,
+        lan: IPv4Interface | None = None,
     ):
         if len(token) < 16:
             raise ValueError("Access Token must contain at least 16 characters.")
@@ -236,17 +265,25 @@ class ImageService:
         self.sequence = 0
         self.active: Work | None = None
         self.slots = threading.BoundedSemaphore(12)
-        self.server = LoopbackServer(("127.0.0.1", port), self._handler())
-        self.thread = threading.Thread(
-            target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
-        )
+        local = BridgeServer(("127.0.0.1", port), self._handler())
+        self.port = local.server_address[1]
+        self.servers = [local]
+        if lan is not None:
+            try:
+                self.servers.append(LanServer(lan, self.port, self._handler(lan=True)))
+            except OSError:
+                local.server_close()
+                raise
+        self.threads = [
+            threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True
+            )
+            for server in self.servers
+        ]
         with _SERVICES_LOCK:
             _SERVICES[self.id] = self
-        self.thread.start()
-
-    @property
-    def port(self) -> int:
-        return self.server.server_address[1]
+        for thread in self.threads:
+            thread.start()
 
     def prune(self):
         cutoff = time.monotonic() - JOB_TTL
@@ -411,16 +448,17 @@ class ImageService:
                         None,
                     )
             self.condition.notify_all()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        for server, thread in zip(self.servers, self.threads, strict=True):
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
         with _SERVICES_LOCK:
             _SERVICES.pop(self.id, None)
         with self.condition:
             self.clear_jobs()
             self.active = None
 
-    def _handler(self):
+    def _handler(self, *, lan: bool = False):
         service = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -441,14 +479,21 @@ class ImageService:
                 )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header(
-                    "Access-Control-Allow-Headers", "Authorization, Content-Type"
-                )
-                self.send_header(
-                    "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"
-                )
-                self.send_header("Access-Control-Allow-Private-Network", "true")
+                origin = self.headers.get("Origin", "")
+                if not lan or _EXTENSION_ORIGIN.fullmatch(origin):
+                    self.send_header(
+                        "Access-Control-Allow-Origin", origin if lan else "*"
+                    )
+                    if lan:
+                        self.send_header("Vary", "Origin")
+                    self.send_header(
+                        "Access-Control-Allow-Headers", "Authorization, Content-Type"
+                    )
+                    self.send_header(
+                        "Access-Control-Allow-Methods",
+                        "GET, POST, PATCH, DELETE, OPTIONS",
+                    )
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -465,10 +510,20 @@ class ImageService:
                 return data
 
             def _dispatch(self):
+                if lan:
+                    # Require the literal IP even when a page can change its DNS.
+                    address, port = self.server.server_address
+                    origin = self.headers.get("Origin")
+                    if self.headers.get("Host") != f"{address}:{port}" or (
+                        origin and not _EXTENSION_ORIGIN.fullmatch(origin)
+                    ):
+                        raise BridgeError(
+                            "Use the LAN IP through a userscript manager.", 403
+                        )
                 if self.command == "OPTIONS":
                     self._reply(200, {})
                     return
-                if not hmac.compare_digest(
+                if not lan and not hmac.compare_digest(
                     self.headers.get("Authorization", ""), f"Bearer {service.token}"
                 ):
                     raise BridgeError("Invalid access token.", 401)
@@ -489,6 +544,10 @@ class ImageService:
                     self._reply(200, state)
                     return
                 if route == "/v1/cache" and self.command == "DELETE":
+                    if lan:
+                        raise BridgeError(
+                            "Clear the cache from the host computer.", 403
+                        )
                     with service.condition:
                         if service.active or any(
                             w.state == "queued" for w in service.works.values()

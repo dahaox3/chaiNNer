@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
 
 from api import Generator, IteratorOutputInfo, NodeContext
-from nodes.impl.comicread import ImageService
+from nodes.impl.comicread import ImageService, lan_interface
 from nodes.properties.inputs import DirectoryInput, NumberInput, TextInput
 from nodes.properties.outputs import ImageOutput, TextOutput
 
@@ -34,6 +35,7 @@ from .. import io_group
 def receive_image_node(
     context: NodeContext, port: int, token: str, cache_directory: Path, cache_limit: int
 ) -> Generator[tuple[np.ndarray, str]]:
+    lan = os.environ.get("CHAINNER_COMICREAD_LAN")
     service = ImageService(
         port,
         token,
@@ -41,6 +43,7 @@ def receive_image_node(
         cache_limit * 1024**3,
         context.execution_fingerprint,
         context,
+        lan=lan_interface(lan) if lan else None,
     )
     context.add_cleanup(service.close, after="chain")
 
