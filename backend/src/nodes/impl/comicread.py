@@ -35,7 +35,9 @@ MAX_UPLOAD = 64 * 1024**2
 MAX_PIXELS = 40_000_000
 MAX_RESULT = 256 * 1024**2
 MAX_QUEUE = 8
+VISIBLE_QUEUE_RESERVE = 2
 MAX_JOBS = 128
+STATE_WAIT_SECONDS = 2.0
 RESULT_MEMORY_LIMIT = 128 * 1024**2
 JOB_TTL = 600
 _SERVICES: dict[str, ImageService] = {}
@@ -265,6 +267,7 @@ class ImageService:
         self.sequence = 0
         self.active: Work | None = None
         self.slots = threading.BoundedSemaphore(12)
+        self.state_waiters = threading.BoundedSemaphore(4)
         local = BridgeServer(("127.0.0.1", port), self._handler())
         self.port = local.server_address[1]
         self.servers = [local]
@@ -358,10 +361,11 @@ class ImageService:
             work = self.works.get(key)
             if work is None:
                 cached = self.cache.get(key)
+                queue_limit = MAX_QUEUE - (VISIBLE_QUEUE_RESERVE if priority > 0 else 0)
                 if (
                     cached is None
                     and sum(w.state == "queued" for w in self.works.values())
-                    >= MAX_QUEUE
+                    >= queue_limit
                 ):
                     raise BridgeError("Queue is full.", 429)
                 image = None if cached is not None else decode_image(data)
@@ -397,6 +401,23 @@ class ImageService:
         job.touched = time.monotonic()
         return job
 
+    def query_job(self, identifier: str, wait_while: str) -> dict:
+        with self.condition:
+            job = self.get_job(identifier)
+            if wait_while in ("queued", "processing") and self.state_waiters.acquire(
+                blocking=False
+            ):
+                try:
+                    self.condition.wait_for(
+                        lambda: self.closed
+                        or job.cancelled
+                        or job.work.state != wait_while,
+                        timeout=STATE_WAIT_SECONDS,
+                    )
+                finally:
+                    self.state_waiters.release()
+            return self.job_state(job)
+
     def next_image(self) -> tuple[np.ndarray, str]:
         if self.active is not None:
             raise RuntimeError("Previous image did not reach Return Image.")
@@ -418,6 +439,7 @@ class ImageService:
                     self.active = work
                     assert work.image is not None
                     image, work.image = work.image, None
+                    self.condition.notify_all()
                     return image, f"{self.id}:{work.key}"
                 self.condition.wait(0.1)
         raise RuntimeError("Image service stopped.")
@@ -534,6 +556,7 @@ class ImageService:
                         state = {
                             "protocol": PROTOCOL_VERSION,
                             "binary_upload": True,
+                            "wait_for_state": True,
                             "fingerprint": service.fingerprint,
                             "paused": service.context.paused,
                             "queued": sum(
@@ -605,9 +628,15 @@ class ImageService:
                             if match[1] in service.jobs:
                                 service.jobs[match[1]].cancelled = True
                             service.prune()
+                            service.condition.notify_all()
                         self._reply(
                             200, {"id": match[1], "state": "cancelled", "cached": False}
                         )
+                        return
+                    if not match[2] and self.command == "GET":
+                        params = parse_qs(urlsplit(self.path).query, max_num_fields=4)
+                        wait_while = params.get("wait_while", [""])[0]
+                        self._reply(200, service.query_job(match[1], wait_while))
                         return
                     with service.condition:
                         job = service.get_job(match[1])
@@ -620,13 +649,12 @@ class ImageService:
                             else:
                                 assert job.work.result is not None
                                 result = job.work.result
-                        elif (not match[2] and self.command in ("GET", "PATCH")) or (
+                        elif (not match[2] and self.command == "PATCH") or (
                             match[2] == "/priority" and self.command == "POST"
                         ):
-                            if self.command in ("PATCH", "POST"):
-                                job.priority = max(
-                                    0, int(json.loads(self._body())["priority"])
-                                )
+                            job.priority = max(
+                                0, int(json.loads(self._body())["priority"])
+                            )
                             result = service.job_state(job)
                         else:
                             raise BridgeError("Unknown endpoint.", 404)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import socket
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -282,6 +283,55 @@ def test_queue_bound_and_clear(service):
     for job in list(service.jobs):
         api(service, f"/jobs/{job}", "DELETE")
     assert api(service, "/cache", "DELETE").status_code == 200
+
+
+def test_visible_pages_have_reserved_queue_slots(service):
+    # Background clients can fill six slots, while another client is reading.
+    for i in range(6):
+        assert upload(service, image_bytes(i / 10), priority=2).status_code == 200
+    assert upload(service, image_bytes(0.6), priority=1).status_code == 429
+    # Another subscription to queued content doesn't consume a slot.
+    assert upload(service, image_bytes(0.2), priority=1).status_code == 200
+    first = upload(service, image_bytes(0.7)).json()
+    second = upload(service, image_bytes(0.8)).json()
+    assert first["state"] == second["state"] == "queued"
+    assert upload(service, image_bytes(0.9)).status_code == 429
+
+    image, request_id = service.next_image()
+    assert request_id.endswith(service.jobs[first["id"]].work.key)
+    return_image(image, request_id)
+    assert api(service, f"/jobs/{first['id']}/result").content == image_bytes(0.7)
+
+
+def test_waiting_for_job_state_wakes_on_changes(service, monkeypatch):
+    assert api(service, "/status").json()["wait_for_state"] is True
+    route = f"/jobs/{upload(service).json()['id']}"
+    entered = threading.Event()
+    original_wait = service.condition.wait_for
+
+    def track_wait(*args, **kwargs):
+        entered.set()
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(service.condition, "wait_for", track_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(api, service, f"{route}?wait_while=queued")
+        assert entered.wait(1) and not waiting.done()
+        image, request_id = service.next_image()
+        assert waiting.result(timeout=1).json()["state"] == "processing"
+
+        entered.clear()
+        waiting = pool.submit(api, service, f"{route}?wait_while=processing")
+        assert entered.wait(1) and not waiting.done()
+        return_image(image, request_id)
+        assert waiting.result(timeout=1).json()["state"] == "ready"
+
+        queued_route = f"/jobs/{upload(service, image_bytes(0.2)).json()['id']}"
+        entered.clear()
+        waiting = pool.submit(api, service, f"{queued_route}?wait_while=queued")
+        assert entered.wait(1) and not waiting.done()
+        assert api(service, queued_route, "DELETE").status_code == 200
+        assert waiting.result(timeout=1).json()["state"] == "cancelled"
 
 
 def test_disk_cache_restarts_and_profile_invalidation(service, tmp_path):

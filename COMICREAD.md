@@ -53,7 +53,7 @@ The bridge never accepts filesystem paths, model paths or remote image URLs.
 | --- | --- |
 | `GET /v1/status` | Protocol version, workflow fingerprint, paused state and queue length |
 | `POST /v1/jobs` | multipart `image`, unique `request_id` (20–80 URL-safe characters), optional numeric `priority` (0 highest); returns `{id,state,cached,error}` |
-| `GET /v1/jobs/{id}` | Same job state; states are queued, processing, ready, failed |
+| `GET /v1/jobs/{id}` | Job state. With `wait_while=queued` or `wait_while=processing`, waits up to two seconds for a state change when a wait slot is available. |
 | `GET /v1/jobs/{id}/result` | PNG bytes; 409 until ready |
 | `POST /v1/jobs/{id}/priority` | JSON `{priority: number}`; affects queued work |
 | `DELETE /v1/jobs/{id}` | Cancels this subscriber, including uploads not yet received |
@@ -63,14 +63,19 @@ Responses are 200 on success; malformed uploads return 400, wrong tokens 401,
 unknown/expired jobs 404, unavailable results or conflicts 409, excessive uploads
 413, and a full queue 429. Bodies on failure are JSON `{error: string}`. Uploads
 are limited to 64 MiB and decoded input to 40 million pixels. The queue holds up
-to eight distinct images; matching content shares inference but has independent
-subscriber IDs. One subscriber cancelling does not cancel another. An active GPU
+to eight distinct images, with two slots reserved for priority 0 (visible pages).
+Matching content shares inference but has independent subscriber IDs. One
+subscriber cancelling does not cancel another. An active GPU
 operation is allowed to finish and populate the disk cache after cancellation.
 
 New readers use a binary body when status advertises `binary_upload: true`.
 POST the original image bytes as `application/octet-stream` to
 `/v1/jobs?request_id=<id>&priority=<number>`. Both upload formats share the same
 limits, deduplication and cache keys.
+
+When status advertises `wait_for_state: true`, LAN readers can wait for state
+changes over HTTP. The service permits four concurrent state waits to leave slots
+for uploads, results and cancellation. Legacy polling still works.
 
 Completed subscriptions should be DELETEd after downloading. Abandoned jobs expire
 after ten minutes. Under memory pressure the service temporarily spools
