@@ -2,6 +2,7 @@
 const {createRequire} = require('node:module');
 const path = require('node:path');
 const readline = require('node:readline');
+const {combineModels} = require('./merge-ncnn.cjs');
 const {checkInstalled} = require('./patch-daemon-tta.cjs');
 const deps = createRequire(path.join(process.argv[2], 'package.json'));
 const AI = deps('opencomic-ai-bin');
@@ -29,13 +30,14 @@ async function main() {
     let ttaChecked = false;
     for await (const line of lines) {
         try {
-            const {source, dest, steps} = JSON.parse(line);
+            const {source, dest, steps, combinedModelsDir} = JSON.parse(line);
+            const pipeline = combinedModelsDir ? combineModels(AI, steps, combinedModelsDir) : steps;
             if (!ttaChecked && steps.some(step => step.tta)) {
                 checkInstalled(deps.resolve('opencomic-ai-bin'));
                 ttaChecked = true;
             }
-            steps.forEach(registerCustom);
-            await AI.pipeline(source, dest, steps, progress => send({progress}));
+            pipeline.forEach(registerCustom);
+            await AI.pipeline(source, dest, pipeline, progress => send({progress}));
             send({done: true});
         } catch (error) {
             send({error: String(error.message || error)});

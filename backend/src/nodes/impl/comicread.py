@@ -29,6 +29,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from api import NodeContext
+from nodes.impl.native_png import get_native_png
 
 PROTOCOL_VERSION = 1
 MAX_UPLOAD = 64 * 1024**2
@@ -445,7 +446,12 @@ class ImageService:
         raise RuntimeError("Image service stopped.")
 
     def complete(self, key: str, image: np.ndarray):
-        data = encode_image(image)
+        native = get_native_png(image)
+        data = (
+            native
+            if native is not None and len(native) <= MAX_RESULT
+            else encode_image(image)
+        )
         with self.condition:
             work = self.active
             if self.closed or work is None or work.key != key:

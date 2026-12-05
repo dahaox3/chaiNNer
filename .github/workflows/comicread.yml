@@ -22,7 +22,7 @@ jobs:
               run: |
                   npm ci --omit=dev --ignore-scripts --no-audit --no-fund
                   node patch-daemon-tta.cjs .
-                  node --test ../../../../tests/test_opencomic_daemon.cjs
+                  node --test ../../../../tests/test_opencomic_daemon.cjs ../../../../tests/test_opencomic_merge.cjs
 
     bridge:
         runs-on: ubuntu-latest

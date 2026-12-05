@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import socket
+import struct
 import threading
 import uuid
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from ipaddress import IPv4Interface
@@ -31,6 +33,7 @@ from nodes.impl.comicread import (
     lan_interface,
     return_image,
 )
+from nodes.impl.native_png import get_native_png, remember_native_png
 from process import (
     ExecutionId,
     Executor,
@@ -375,6 +378,52 @@ def test_alpha_and_color_roundtrip():
     np.testing.assert_allclose(decode_image(encode_image(image)), image, atol=1 / 255)
     with pytest.raises(BridgeError):
         decode_image(b"broken")
+
+
+def png_with_chunk(png, kind, payload):
+    chunk = kind + payload
+    return (
+        png[:33]
+        + struct.pack(">I", len(payload))
+        + chunk
+        + struct.pack(">I", zlib.crc32(chunk))
+        + png[33:]
+    )
+
+
+def test_native_png_is_returned_for_its_read_only_rgb_image(service):
+    job = upload(service).json()["id"]
+    image, request_id = service.next_image()
+    png = encode_image(image)
+    native = png_with_chunk(png, b"gAMA", struct.pack(">I", 45455))
+    native = png_with_chunk(native, b"sRGB", b"\0")
+    image.setflags(write=False)
+    remember_native_png(image, native)
+    return_image(image, request_id)
+    result = api(service, f"/jobs/{job}/result")
+    assert result.headers["Content-Type"] == "image/png"
+    assert result.content == native and result.content != png
+
+    job = upload(service, image_bytes(0.6)).json()["id"]
+    image, request_id = service.next_image()
+    image.setflags(write=False)
+    remember_native_png(image, encode_image(image))
+    result_image = 1 - image
+    return_image(result_image, request_id)
+    assert api(service, f"/jobs/{job}/result").content == encode_image(result_image)
+
+
+def test_native_png_lookup_rejects_changed_layout_and_color_metadata():
+    data = image_bytes()
+    image = decode_image(data)
+    image.setflags(write=False)
+    remember_native_png(image, png_with_chunk(data, b"gAMA", struct.pack(">I", 100000)))
+    assert get_native_png(image) is None
+    remember_native_png(image, data)
+    assert get_native_png(image) == data
+    assert get_native_png(image[:, ::-1]) is None
+    image.shape = (13, 9, 3)
+    assert get_native_png(image) is None
 
 
 def test_stream_timing_is_bounded():

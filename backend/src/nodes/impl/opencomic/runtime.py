@@ -18,6 +18,7 @@ import psutil
 
 from api import NodeContext
 from nodes.impl.image_utils import normalize, to_uint8
+from nodes.impl.native_png import remember_native_png
 from nodes.utils.utils import get_h_w_c
 
 from .pipeline import prepare_models
@@ -43,6 +44,8 @@ class Worker:
         )
         self.events: queue.Queue[str | None] = queue.Queue()
         self.lock = threading.Lock()
+        self._scratch = runtime.parent.parent / "runtime-temp" / "opencomic"
+        self._combined_models: TemporaryDirectory | None = None
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -54,13 +57,29 @@ class Worker:
         finally:
             self.events.put(None)
 
-    def run(self, context: NodeContext, source: Path, dest: Path, steps: list[dict]):
+    def run(
+        self,
+        context: NodeContext,
+        source: Path,
+        dest: Path,
+        steps: list[dict],
+        *,
+        combine_models: bool = False,
+    ):
         with self.lock:
+            request = {"source": str(source), "dest": str(dest), "steps": steps}
+            if combine_models and len(steps) > 1:
+                if self._combined_models is None:
+                    self._scratch.mkdir(parents=True, exist_ok=True)
+                    self._combined_models = TemporaryDirectory(
+                        prefix="combined-", dir=self._scratch
+                    )
+                    (Path(self._combined_models.name) / "models").mkdir()
+                request["combinedModelsDir"] = str(
+                    Path(self._combined_models.name) / "models"
+                )
             assert self.proc.stdin
-            self.proc.stdin.write(
-                json.dumps({"source": str(source), "dest": str(dest), "steps": steps})
-                + "\n"
-            )
+            self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
             last_response = time.monotonic()
             while True:
@@ -116,6 +135,9 @@ class Worker:
         self.reader.join(timeout=2)
         if self.proc.stdout:
             self.proc.stdout.close()
+        if self._combined_models is not None:
+            self._combined_models.cleanup()
+            self._combined_models = None
 
 
 _workers: WeakKeyDictionary[NodeContext, Worker] = WeakKeyDictionary()
@@ -123,7 +145,12 @@ _workers_lock = threading.Lock()
 
 
 def process_image(
-    context: NodeContext, image: np.ndarray, steps: list[dict], scale: int
+    context: NodeContext,
+    image: np.ndarray,
+    steps: list[dict],
+    scale: int,
+    *,
+    combine_models: bool = False,
 ):
     if not steps:
         return image
@@ -161,12 +188,22 @@ def process_image(
                 _workers[context] = worker
                 context.add_cleanup(worker.close)
         try:
-            worker.run(context, source, dest, steps)
+            worker.run(context, source, dest, steps, combine_models=combine_models)
         except BaseException:
             # Also reap the native process before releasing this image's files.
             worker.close()
             raise
-        result = cv2.imdecode(np.fromfile(dest, dtype=np.uint8), cv2.IMREAD_COLOR)
+        native = (
+            dest.read_bytes()
+            if channels == 3 and context.execution_fingerprint
+            else None
+        )
+        encoded = (
+            np.frombuffer(native, dtype=np.uint8)
+            if native is not None
+            else np.fromfile(dest, dtype=np.uint8)
+        )
+        result = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         if result is None or result.shape[:2] != (h * scale, w * scale):
             actual = result.shape[:2] if result is not None else None
             raise ValueError(
@@ -182,5 +219,8 @@ def process_image(
                     alpha, (w * scale, h * scale), interpolation=cv2.INTER_LINEAR
                 )
             result = np.dstack((result, alpha))
+        if native is not None:
+            result.setflags(write=False)
+            remember_native_png(result, native)
         context.set_progress(1)
         return result

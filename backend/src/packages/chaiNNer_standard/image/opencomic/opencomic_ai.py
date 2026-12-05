@@ -8,6 +8,7 @@ from api import NodeContext
 from nodes.groups import Condition, if_enum_group, if_group
 from nodes.impl.opencomic.pipeline import (
     ADVANCED_INPUT,
+    COMBINE_INPUT,
     CUSTOM,
     DESCREEN,
     MASK,
@@ -120,6 +121,12 @@ def custom_param(label: str):
             NumberInput("Tile Size (0 = Auto)", default=0, min=0, max=8192).with_id(15),
             BoolInput("Test-Time Augmentation", default=False).with_id(TTA_INPUT),
             BoolInput("Force FP32", default=False).with_id(17),
+            BoolInput("Combine Models / 合并推理", default=False)
+            .with_id(COMBINE_INPUT)
+            .with_docs(
+                "Run compatible built-in OpenComic models in a single Vulkan inference. "
+                "Use one precision and turn off TTA and Keep Big Halftones. Pixels near tile boundaries can differ."
+            ),
         ),
     ],
     outputs=[
@@ -150,6 +157,7 @@ def opencomic_ai_node(
     tile: int,
     tta: bool,
     fp32: bool,
+    combine: bool,
 ) -> np.ndarray:
     h, w = image.shape[:2]
     steps, factor = steps_for(
@@ -173,4 +181,6 @@ def opencomic_ai_node(
         advanced and fp32,
         mask_model=mask_model,
     )
-    return process_image(context, image, steps, factor)
+    return process_image(
+        context, image, steps, factor, combine_models=advanced and combine
+    )

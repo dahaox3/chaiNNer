@@ -69,6 +69,19 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
     settings = {}
     for node_id, node in sorted(chain.nodes.items()):
         values = chain.inputs.inputs.get(node_id, {})
+        is_opencomic = node.schema_id == "chainner:image:opencomic_ai"
+        if is_opencomic:
+            from nodes.impl.opencomic.pipeline import (
+                ADVANCED_INPUT,
+                CACHE_VERSION,
+                COMBINE_CACHE_VERSION,
+                COMBINE_INPUT,
+                TTA_INPUT,
+            )
+
+            if COMBINE_INPUT in values and not values[COMBINE_INPUT]:
+                # Old workflows had no Combine Models input; reuse their PNGs.
+                values = {i: value for i, value in values.items() if i != COMBINE_INPUT}
         nodes.append(
             (
                 node_id,
@@ -80,14 +93,7 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
                 ),
             )
         )
-        is_opencomic = node.schema_id == "chainner:image:opencomic_ai"
         if is_opencomic:
-            from nodes.impl.opencomic.pipeline import (
-                ADVANCED_INPUT,
-                CACHE_VERSION,
-                TTA_INPUT,
-            )
-
             # Older TTA-on results were produced without augmentation. Preserve
             # the existing disk cache for graphs that cannot enable TTA.
             uses_tta = all(
@@ -95,6 +101,12 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
                 for i in (ADVANCED_INPUT, TTA_INPUT)
             )
             version = (*CACHE_VERSION, "daemon-tta-1") if uses_tta else CACHE_VERSION
+            uses_combine = all(
+                values.get(i) or chain.edge_to(node_id, i) is not None
+                for i in (ADVANCED_INPUT, COMBINE_INPUT)
+            )
+            if uses_combine:
+                version = (*version, COMBINE_CACHE_VERSION)
             nodes.append(("opencomic", version))
         for node_input in node.data.inputs:
             if node_input.kind == "file":
