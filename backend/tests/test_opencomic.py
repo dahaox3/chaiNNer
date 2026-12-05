@@ -59,6 +59,25 @@ def test_reader_order_mask_and_bypass():
     assert "keepBigHalftone" not in steps(descreen=oc.DESCREEN, keep=False)[0][0]
 
 
+def test_v4_halftone_mask_selects_its_own_weights():
+    key = "opencomic-ai-descreen-mask-fast-v4"
+    passes, _ = steps(descreen=oc.DESCREEN, mask_model=key)
+    assert passes[0]["keepBigHalftone"]["model"] == key
+    assert set(oc.MODELS["descreen-mask"][key]["files"]) <= oc.model_files(passes)
+    with pytest.raises(ValueError, match="Unknown OpenComic halftone mask"):
+        steps(descreen=oc.DESCREEN, mask_model="invalid")
+
+
+def test_fast_v4_artifact_uses_fp32_for_that_stage():
+    passes, _ = steps(
+        artifact=oc.ARTIFACT_FAST_V4,
+        descreen=oc.DESCREEN,
+        upscale=oc.UPSCALE,
+    )
+    assert passes[0] == {"model": oc.ARTIFACT_FAST_V4, "fp32": True}
+    assert all("fp32" not in stage for stage in passes[1:])
+
+
 @pytest.mark.parametrize(
     "width,height,limit,auto,model,manual,factor",
     [

@@ -18,11 +18,12 @@ import requests
 from api import InputId, Progress
 
 CATALOG = json.loads(Path(__file__).with_name("catalog.json").read_text("utf-8"))
-CACHE_VERSION = ("opencomic-ai-bin-1.6.1", CATALOG["revision"], 1)
+CACHE_VERSION = ("opencomic-ai-bin-1.6.4", CATALOG["revision"], 2)
 ADVANCED_INPUT = InputId(14)
 TTA_INPUT = InputId(16)
 MODELS = CATALOG["models"]
 ARTIFACT = "opencomic-ai-artifact-removal-balanced-v3-ps"
+ARTIFACT_FAST_V4 = "opencomic-ai-artifact-removal-fast-v4-preview"
 DESCREEN = "opencomic-ai-descreen-hard-fast-v4-preview"
 MASK = "opencomic-ai-descreen-mask-fast-v3-256"
 UPSCALE = "opencomic-ai-upscale-fast-v3"
@@ -34,7 +35,12 @@ def _step(stage: str, key: str, param: Path | None, native: int):
     if key != CUSTOM:
         if key not in MODELS[stage]:
             raise ValueError(f"Unknown OpenComic {stage} model: {key}")
-        return {"model": key}, MODELS[stage][key]["scales"]
+        step: dict[str, Any] = {"model": key}
+        if key == ARTIFACT_FAST_V4:
+            # The shipped Vulkan binary can lose the device in low precision
+            # for this preview and still return a black PNG with exit code 0.
+            step["fp32"] = True
+        return step, MODELS[stage][key]["scales"]
     if param is None:
         raise ValueError(f"Select a custom {stage} NCNN .param file.")
     param = param.resolve()
@@ -72,6 +78,8 @@ def steps_for(
     tile: int,
     tta: bool,
     fp32: bool,
+    *,
+    mask_model: str = MASK,
 ) -> tuple[list[dict[str, Any]], int]:
     options = {k: v for k, v in (("tileSize", tile), ("tta", tta), ("fp32", fp32)) if v}
     steps = []
@@ -81,7 +89,9 @@ def steps_for(
     if descreen != OFF:
         step, _ = _step("descreen", descreen, descreen_param, 1)
         if keep:
-            mask = {"model": MASK, "minSize": min_size, **options}
+            if mask_model not in MODELS["descreen-mask"]:
+                raise ValueError(f"Unknown OpenComic halftone mask: {mask_model}")
+            mask = {"model": mask_model, "minSize": min_size, **options}
             if artifact == OFF:
                 mask["artifactRemoval"] = {"model": ARTIFACT, **options}
             step["keepBigHalftone"] = mask

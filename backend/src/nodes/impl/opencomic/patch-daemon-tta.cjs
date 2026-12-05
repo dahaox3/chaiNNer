@@ -1,4 +1,4 @@
-// opencomic-ai-bin 1.6.1 configures the native network before the first image.
+// opencomic-ai-bin 1.6.4 configures the native network before the first image.
 // Put TTA in initArgs, which are also the key for reusing a daemon.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,7 +18,7 @@ function patchRuntime(directory) {
     const deps = createRequire(path.resolve(directory, 'package.json'));
     const dist = path.dirname(deps.resolve('opencomic-ai-bin'));
     const pkg = JSON.parse(fs.readFileSync(path.join(dist, '..', 'package.json'), 'utf8'));
-    if (pkg.version !== '1.6.1') throw new Error('Review daemon TTA support before updating opencomic-ai-bin ' + pkg.version);
+    if (pkg.version !== '1.6.4') throw new Error('Review daemon TTA support before updating opencomic-ai-bin ' + pkg.version);
     for (const name of ['index.cjs', 'index.mjs']) {
         const entry = path.join(dist, name);
         const source = fs.readFileSync(entry, 'utf8');

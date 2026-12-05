@@ -1,7 +1,27 @@
 {
-  "revision": "ca1c17faabcb029a14b8bcabfc864227d6b9e2b2",
+  "revision": "d4b4d4e37c7733427a1a8b826d16394703f9a262",
   "models": {
     "artifact-removal": {
+      "opencomic-ai-artifact-removal-fast-v4-preview": {
+        "name": "OpenComic AI Artifact Removal Fast v4 Preview",
+        "scales": [
+          1
+        ],
+        "files": [
+          "artifact-removal/models/opencomic-ai-artifact-removal-fast-v4-preview.bin",
+          "artifact-removal/models/opencomic-ai-artifact-removal-fast-v4-preview.param"
+        ]
+      },
+      "opencomic-ai-artifact-removal-balanced-v4-preview": {
+        "name": "OpenComic AI Artifact Removal Balanced v4 Preview",
+        "scales": [
+          1
+        ],
+        "files": [
+          "artifact-removal/models/opencomic-ai-artifact-removal-balanced-v4-preview.bin",
+          "artifact-removal/models/opencomic-ai-artifact-removal-balanced-v4-preview.param"
+        ]
+      },
       "opencomic-ai-artifact-removal-balanced-v3-ps": {
         "name": "OpenComic AI Artifact Removal Balanced v3",
         "scales": [
@@ -254,6 +274,16 @@
         "files": [
           "descreen-mask/models/opencomic-ai-descreen-mask-fast-v3-256.bin",
           "descreen-mask/models/opencomic-ai-descreen-mask-fast-v3-256.param"
+        ]
+      },
+      "opencomic-ai-descreen-mask-fast-v4": {
+        "name": "OpenComic AI Descreen Mask Fast v4",
+        "scales": [
+          1
+        ],
+        "files": [
+          "descreen-mask/models/opencomic-ai-descreen-mask-fast-v4.bin",
+          "descreen-mask/models/opencomic-ai-descreen-mask-fast-v4.param"
         ]
       }
     },
@@ -720,6 +750,22 @@
     }
   },
   "files": {
+    "artifact-removal/models/opencomic-ai-artifact-removal-fast-v4-preview.bin": [
+      5110960,
+      "ca3684645f367bb7f7a7e3b24a5913e1f7c81c32"
+    ],
+    "artifact-removal/models/opencomic-ai-artifact-removal-fast-v4-preview.param": [
+      55424,
+      "dba41922370217d0a5f8cb6077c3ef9557f5ae7a"
+    ],
+    "artifact-removal/models/opencomic-ai-artifact-removal-balanced-v4-preview.bin": [
+      20334104,
+      "757ddc49c7c23c8370fc8c28a0f457e32e30b6c6"
+    ],
+    "artifact-removal/models/opencomic-ai-artifact-removal-balanced-v4-preview.param": [
+      55952,
+      "2c4fc587b80375eb279efdc61e5a808086f00ec6"
+    ],
     "artifact-removal/models/opencomic-ai-artifact-removal-balanced-v3-ps.bin": [
       8435508,
       "1a821ec6018e69f70b6d2ef051eecaa21aeb2458"
@@ -919,6 +965,14 @@
     "descreen-mask/models/opencomic-ai-descreen-mask-fast-v3-256.param": [
       22760,
       "ac0088c91aa7617a39816cab17a3a993fdf52bd1"
+    ],
+    "descreen-mask/models/opencomic-ai-descreen-mask-fast-v4.bin": [
+      2244728,
+      "6ebc341b6266e0076c1411372d1cde3f470c0fa4"
+    ],
+    "descreen-mask/models/opencomic-ai-descreen-mask-fast-v4.param": [
+      68838,
+      "afe4f3b0e8c2d6e924e6f379715def6a41c5a090"
     ],
     "upscale/models/opencomic-ai-upscale-2x-fast-v3.bin": [
       1431620,

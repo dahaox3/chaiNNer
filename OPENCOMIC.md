@@ -1,6 +1,6 @@
 # OpenComic 漫画修复
 
-在 chaiNNer 的 Image 分类搜索 **OpenComic AI**。节点依次执行去压缩伪影、去网点和超分，每个模型菜单都能选 **Off / 关闭**。这三个菜单来自 OpenComic 官方运行库 1.6.1，分别有 12、12、31 个内置选项。模型名称中有版本和质量档位。
+在 chaiNNer 的 Image 分类搜索 **OpenComic AI**。节点依次执行去压缩伪影、去网点和超分，每步都可以关闭。OpenComic 官方运行库 1.6.4 提供 14 个去伪影模型、12 个去网点模型、31 个超分模型和 2 个大网点掩膜。去伪影菜单新增 Fast 和 Balanced V4 Preview。
 
 ## 阅读时使用
 
@@ -8,11 +8,13 @@
 - 仓库和便携压缩包附通用模板 `ComicRead-OpenComic-2x.chn`，首次打开时在 Receive Image 填自己的令牌和成品缓存目录。本机交付的中文文件已填入现有连接设置。
 - 在现有黑白／彩色工作流中，若想让自己的 PyTorch 模型负责超分，把 OpenComic AI 接在图片通往 Upscale Image 的连线上，OpenComic 节点的 Upscaling 选 Off。原图仍可直接供 Is Grayscale 判断，Request ID 仍直接连到 Return Image。
 - **保留大网点**按页面高度和尺寸阈值检测应保留的网点，默认阈值 3%。阈值越大，越偏向保留较粗的网点。开启后，官方管线会生成掩膜并合成图像。若已全图去伪影，直接使用清理过的图像。只开去网点时，官方会单独清理保留区域。V4 Preview 模型自身会抑制摩尔纹。
+- 勾选「保留大网点」后，可以在 **Halftone Mask / 大网点掩膜** 中选择 Fast V4 或 Fast V3。原工作流继续默认使用 Fast V3。
 - **超分**可选手动或自动倍率。手动倍率取该模型支持的最近值。自动倍率根据输入面积和 Max Input Megapixels 计算 2× 到 4× 的目标，再取模型支持的最近值。超过上限时，去伪影和去网点照常执行，只跳过超分。上限为 0 时解除限制，自动倍率仍用 2 MP 作为参考。Waifu2x 支持多次 2× 推理。Real-CUGAN 和 Waifu2x 会显示降噪级别。
 - 三步都支持自定义兼容 Upscayl 的 NCNN 权重。将同名 `.param` 和 `.bin` 放在一起，选择对应步骤的 Custom NCNN，然后选择 `.param`。自定义超分模型另填原生倍率。高级选项有分块大小、TTA 和强制 FP32，应用于已启用的步骤。
+- Fast V4 Preview 去伪影单独使用 FP32。此模型在随库提供的 Vulkan 后端上以默认低精度运行时，实测可能返回黑图。
 - 用在普通图片时，也可以连接 Load Image 和 Save Image。节点按 8 位 RGB 将像素传给官方后端，灰度图返回灰度。透明度单独保留，放大时线性缩放。修改图参数或模型后，停止并重新运行阅读工作流。
 
-**Test-Time Augmentation（TTA）** 默认为关闭。在高级设置勾选后，原生模型会从 8 个方向处理图像，并将结果对齐取平均。阅读工作流需要停止再运行，改动才会生效。同一设置下可以持续复用模型。旧版勾选 TTA 的成品会在首次阅读时重新计算，关闭 TTA 的工作流可以继续命中旧缓存。
+**Test-Time Augmentation（TTA）** 默认为关闭。在高级设置勾选后，原生模型会从 8 个方向处理图像，并将结果对齐取平均。阅读工作流需要停止再运行，改动才会生效。同一设置下可以持续复用模型。升级到 1.6.4 后，OpenComic 工作流首次处理时会使用新的缓存键，应用改进后的分块对齐和掩膜处理。
 
 ## 运行库与文件
 
@@ -22,7 +24,7 @@
 
 ## 维护与重建
 
-安装脚本会将固定版 `opencomic-ai-bin@1.6.1` 的 `-x` 移入原生进程启动参数。它同时进入守护进程的复用键。升级依赖时核对上游的 `spawnDaemon`，运行 `node --test backend/tests/test_opencomic_daemon.cjs`（将 `CHAINNER_OPENCOMIC_RUNTIME` 指向已准备的运行库）。
+安装脚本会将固定版 `opencomic-ai-bin@1.6.4` 的 `-x` 移入原生进程启动参数。它同时进入守护进程的复用键。升级依赖时核对上游的 `spawnDaemon`，运行 `node --test backend/tests/test_opencomic_daemon.cjs`（将 `CHAINNER_OPENCOMIC_RUNTIME` 指向已准备的运行库）。
 
 适配代码位于 `backend/src/nodes/impl/opencomic`。在 Windows x64 开发机上安装 Node 和 npm 后，将脚本的 Destination 指向便携版的 `resources/opencomic-runtime`，或源码检出的 `backend/opencomic-runtime`。安装脚本在此专用目录执行 npm ci，版本以随附的 lockfile 为准。
 
@@ -30,6 +32,6 @@
 .\backend\src\nodes\impl\opencomic\install-windows.ps1 -Destination 'F:\chaiNNer-GFISRv2\resources\opencomic-runtime'
 ```
 
-可用 `CHAINNER_OPENCOMIC_RUNTIME` 和 `CHAINNER_OPENCOMIC_MODELS` 指定其他目录。升级时核对 OpenComic 阅读器的步骤顺序、掩膜与自动倍率逻辑，同步 package.json、lockfile 和 update-catalog.cjs 的模型仓库版本。将 NODE_PATH 指向运行库的 node_modules 后运行 `node update-catalog.cjs` 重新生成目录，更新 pipeline.py 的缓存版本并运行 `pytest backend/tests/test_opencomic.py`。GPU 回归覆盖固定／自动倍率、保留大网点的官方样图，以及服务停止后的原生进程释放。
+可用 `CHAINNER_OPENCOMIC_RUNTIME` 和 `CHAINNER_OPENCOMIC_MODELS` 指定其他目录。升级时核对 OpenComic 阅读器的步骤顺序、掩膜与自动倍率逻辑，同步 package.json、lockfile 和 update-catalog.cjs 的模型仓库版本。将 NODE_PATH 指向运行库的 node_modules 后运行 `node update-catalog.cjs` 重新生成目录。GitHub API 限流时，可以用 `gh api` 获取对应版本的递归 Git tree JSON，并将文件路径传给生成脚本。更新 pipeline.py 的缓存版本并运行 `pytest backend/tests/test_opencomic.py`。
 
-OpenComic AI 模型作者为 Oleguer Llopart Mora，官方权重采用 CC BY 4.0。模型文件按上游原样使用。第三方模型分别适用其作者的条款。官方运行库附带其代码和模型许可，原生 Upscayl 后端的许可和源码来自作者维护的仓库，Node 与 npm 依赖的许可随运行库保留。[原生后端源码与构建说明](https://github.com/ollm/upscayl-ncnn) · [官方 AI 指南](https://www.opencomic.ollm.dev/docs/guides/ai/) · [官方运行库](https://github.com/ollm/opencomic-ai-bin) · [固定版本的权重及来源](https://github.com/ollm/opencomic-ai-models/tree/ca1c17faabcb029a14b8bcabfc864227d6b9e2b2) · [阅读器的处理顺序](https://github.com/ollm/OpenComic/blob/34d5e3112a53cd10107cf924525ba20c2376c0a4/scripts/reading/render/ai.js#L97-L166)
+OpenComic AI 模型作者为 Oleguer Llopart Mora，官方权重采用 CC BY 4.0。模型文件按上游原样使用。第三方模型分别适用其作者的条款。官方运行库附带其代码和模型许可，原生 Upscayl 后端的许可和源码来自作者维护的仓库，Node 与 npm 依赖的许可随运行库保留。[原生后端源码与构建说明](https://github.com/ollm/upscayl-ncnn) · [官方 AI 指南](https://www.opencomic.ollm.dev/docs/guides/ai/) · [官方运行库](https://github.com/ollm/opencomic-ai-bin) · [1.6.4 的权重及来源](https://github.com/ollm/opencomic-ai-models/tree/d4b4d4e37c7733427a1a8b826d16394703f9a262) · [阅读器的处理顺序](https://github.com/ollm/OpenComic/blob/34d5e3112a53cd10107cf924525ba20c2376c0a4/scripts/reading/render/ai.js#L97-L166)

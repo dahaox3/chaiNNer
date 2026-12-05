@@ -10,6 +10,7 @@ from nodes.impl.opencomic.pipeline import (
     ADVANCED_INPUT,
     CUSTOM,
     DESCREEN,
+    MASK,
     MODELS,
     OFF,
     TTA_INPUT,
@@ -75,7 +76,16 @@ def custom_param(label: str):
                     max=100,
                     precision=2,
                     unit="%",
-                ).with_id(6)
+                ).with_id(6),
+                DropDownInput(
+                    "string",
+                    "Halftone Mask / 大网点掩膜",
+                    [
+                        {"option": model["name"], "value": key}
+                        for key, model in MODELS["descreen-mask"].items()
+                    ],
+                    default_value=MASK,
+                ).with_id(18),
             ),
         ),
         model_input("upscale", "Upscaling / 超分", OFF).with_id(7),
@@ -128,6 +138,7 @@ def opencomic_ai_node(
     descreen_param: Path | None,
     keep: bool,
     min_size: float,
+    mask_model: str,
     upscale: str,
     upscale_param: Path | None,
     native: int,
@@ -160,5 +171,6 @@ def opencomic_ai_node(
         tile if advanced else 0,
         advanced and tta,
         advanced and fp32,
+        mask_model=mask_model,
     )
     return process_image(context, image, steps, factor)

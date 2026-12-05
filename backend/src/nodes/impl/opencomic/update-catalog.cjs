@@ -2,12 +2,19 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const AI = require('opencomic-ai-bin');
-const revision = 'ca1c17faabcb029a14b8bcabfc864227d6b9e2b2';
+const revision = 'd4b4d4e37c7733427a1a8b826d16394703f9a262';
 
 async function main() {
-    const response = await fetch('https://api.github.com/repos/ollm/opencomic-ai-models/git/trees/' + revision + '?recursive=1');
-    if (!response.ok) throw new Error('GitHub returned ' + response.status);
-    const {tree, truncated} = await response.json();
+    const treeFile = process.argv[2];
+    const url = 'https://api.github.com/repos/ollm/opencomic-ai-models/git/trees/' + revision + '?recursive=1';
+    const listing = treeFile
+        ? JSON.parse(await fs.readFile(treeFile, 'utf8'))
+        : await fetch(url).then(response => {
+            if (!response.ok) throw new Error('GitHub returned ' + response.status);
+            return response.json();
+        });
+    const {sha, tree, truncated} = listing;
+    if (sha !== revision) throw new Error('Expected model tree ' + revision);
     if (truncated) throw new Error('Incomplete model listing');
     const blobs = new Map(tree.map(entry => [entry.path, entry]));
     const models = {}, files = {};
