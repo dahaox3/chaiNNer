@@ -125,7 +125,9 @@ def custom_param(label: str):
             .with_id(COMBINE_INPUT)
             .with_docs(
                 "Run compatible built-in OpenComic models in a single Vulkan inference. "
-                "Use one precision and turn off TTA and Keep Big Halftones. Pixels near tile boundaries can differ."
+                "With Keep Big Halftones enabled, the pipeline runs each stage separately "
+                "to restore the selected halftones. Combining requires one precision and "
+                "TTA off. Pixels near tile boundaries can differ."
             ),
         ),
     ],

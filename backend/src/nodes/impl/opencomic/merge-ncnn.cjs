@@ -60,9 +60,13 @@ function argValue(args, flag) {
 }
 
 function combineModels(ai, steps, directory) {
-    const unsupported = 'Combine Models requires built-in OpenComic NCNN models with TTA and Keep Big Halftones disabled.';
+    // Restoring big halftones needs the descreen input and output before upscaling.
+    // Keep the official pipeline's mask and compositing steps in that case.
+    if (steps.some(step => step.keepBigHalftone)) return steps;
+
+    const unsupported = 'Combine Models requires built-in OpenComic NCNN models with TTA disabled.';
     const configs = steps.map(step => {
-        if (step.custom || !step.model.startsWith('opencomic-ai-') || step.keepBigHalftone || step.tta || step.iterations) {
+        if (step.custom || !step.model.startsWith('opencomic-ai-') || step.tta || step.iterations) {
             throw new Error(unsupported);
         }
         const model = ai.model(step.model);

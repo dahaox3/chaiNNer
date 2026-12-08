@@ -43,6 +43,19 @@ test('compose native weights once, using alignment and precision from the native
     assert.deepEqual(combineModels(ai, [a, b], directory), [combined]);
     assert.equal(Object.keys(custom).length, 1);
     assert.throws(() => combineModels(ai, [{...a, tta: true}, b], directory), /TTA/u);
-    assert.throws(() => combineModels(ai, [{...a, keepBigHalftone: {}}, b], directory), /Keep Big Halftones/u);
     assert.throws(() => combineModels(ai, [a, {...b, fp32: true}], directory), /one precision/u);
+});
+
+test('keep the masked descreen stage and its neighbors separate', () => {
+    const ai = {model: () => assert.fail('The masked pipeline must not build a merged model')};
+    const steps = [
+        {model: 'opencomic-ai-artifact-removal-balanced-v4-preview', tileSize: 512},
+        {
+            model: 'opencomic-ai-descreen-hard-balanced-v4-preview',
+            tileSize: 512,
+            keepBigHalftone: {model: 'opencomic-ai-descreen-mask-fast-v4', minSize: 3, tileSize: 512},
+        },
+        {model: 'opencomic-ai-upscale-balanced-v3', scale: 2, tileSize: 512},
+    ];
+    assert.strictEqual(combineModels(ai, steps), steps);
 });
