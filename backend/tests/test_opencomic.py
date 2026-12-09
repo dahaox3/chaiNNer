@@ -217,7 +217,12 @@ def test_tta_changes_pixels_and_reuses_the_right_network():
     not os.environ.get("CHAINNER_OPENCOMIC_GPU_TEST"),
     reason="Optional native Vulkan runtime",
 )
-def test_masked_gpu_restore_preserves_rgb_and_releases_on_switch():
+@pytest.mark.parametrize(
+    ("height", "width"),
+    [(175, 193), (37, 67)],
+    ids=["multiple-tiles", "odd-winograd-border"],
+)
+def test_masked_gpu_restore_preserves_rgb_and_releases_on_switch(height, width):
     runtime = Path(
         os.environ.get(
             "CHAINNER_OPENCOMIC_RUNTIME",
@@ -227,7 +232,7 @@ def test_masked_gpu_restore_preserves_rgb_and_releases_on_switch():
     if not (runtime / "opencomic-halftone.exe").is_file():
         pytest.skip("Requires the Windows Vulkan halftone helper")
     ctx = Mock(spec=NodeContext)
-    image = np.random.default_rng(35).random((175, 193, 3), dtype=np.float32)
+    image = np.random.default_rng(35).random((height, width, 3), dtype=np.float32)
     pipeline = steps(
         artifact="opencomic-ai-artifact-removal-balanced-v4-preview",
         descreen="opencomic-ai-descreen-hard-balanced-v4-preview",

@@ -29,6 +29,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from api import NodeContext
+from nodes.impl.image_utils import normalize
 from nodes.impl.native_png import get_native_png
 
 PROTOCOL_VERSION = 1
@@ -88,26 +89,36 @@ class LanServer(BridgeServer):
         return IPv4Address(client_address[0]) in self.network
 
 
-def decode_image(data: bytes) -> np.ndarray:
+def _decode_pixels(data: bytes) -> np.ndarray:
     try:
         with Image.open(io.BytesIO(data)) as source:
             if source.width * source.height > MAX_PIXELS:
                 raise BridgeError("Input image exceeds 40 million pixels.", 413)
-            oriented = ImageOps.exif_transpose(source)
+            oriented = (
+                ImageOps.exif_transpose(source)
+                if source.getexif().get(274) in range(2, 9)
+                else source
+            )
+            oriented.load()
             mode = (
                 "RGBA"
                 if "A" in oriented.getbands() or "transparency" in oriented.info
                 else "RGB"
             )
-            image = np.array(oriented.convert(mode))
-        image = cv2.cvtColor(
+            image = np.asarray(
+                oriented if oriented.mode == mode else oriented.convert(mode)
+            )
+        return cv2.cvtColor(
             image, cv2.COLOR_RGBA2BGRA if mode == "RGBA" else cv2.COLOR_RGB2BGR
         )
-        return image.astype(np.float32) / 255
     except BridgeError:
         raise
     except Exception as error:
         raise BridgeError("Invalid or unsupported image.") from error
+
+
+def decode_image(data: bytes) -> np.ndarray:
+    return normalize(_decode_pixels(data))
 
 
 def encode_image(image: np.ndarray) -> bytes:
@@ -369,7 +380,7 @@ class ImageService:
                     >= queue_limit
                 ):
                     raise BridgeError("Queue is full.", 429)
-                image = None if cached is not None else decode_image(data)
+                image = None if cached is not None else _decode_pixels(data)
                 self.sequence += 1
                 work = Work(
                     key,
@@ -433,16 +444,18 @@ class ImageService:
                     for job in self.jobs.values()
                     if not job.cancelled and job.work.state == "queued"
                 ]
-                if candidates:
-                    job = min(candidates, key=lambda value: value[:2])[2]
-                    work = job.work
-                    work.state = "processing"
-                    self.active = work
-                    assert work.image is not None
-                    image, work.image = work.image, None
-                    self.condition.notify_all()
-                    return image, f"{self.id}:{work.key}"
-                self.condition.wait(0.1)
+                if not candidates:
+                    self.condition.wait(0.1)
+                    continue
+                job = min(candidates, key=lambda value: value[:2])[2]
+                work = job.work
+                work.state = "processing"
+                self.active = work
+                assert work.image is not None
+                image, work.image = work.image, None
+                self.condition.notify_all()
+            # Only the page handed to the graph needs float32; queued pages stay uint8.
+            return normalize(image), f"{self.id}:{work.key}"
         raise RuntimeError("Image service stopped.")
 
     def complete(self, key: str, image: np.ndarray):

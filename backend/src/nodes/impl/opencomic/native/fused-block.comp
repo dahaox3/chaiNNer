@@ -1,0 +1,75 @@
+#version 450
+
+// Inputs use NCNN's pack4 FP16 storage. Arithmetic stays in FP32, with the
+// same FP16 rounding at the removed layer boundary.
+layout(binding = 0) readonly buffer First { uvec2 first[]; };
+layout(binding = 1) readonly buffer Second { uvec2 second[]; };
+layout(binding = 2) readonly buffer Third { uvec2 third[]; };
+#ifdef RESIDUAL
+layout(binding = 3) writeonly buffer Result { uvec2 result[]; };
+#else
+layout(binding = 3) readonly buffer Fourth { uvec2 fourth[]; };
+layout(binding = 4) readonly buffer Fifth { uvec2 fifth[]; };
+layout(binding = 5) readonly buffer Sixth { uvec2 sixth[]; };
+layout(binding = 6) writeonly buffer Result { uvec2 result[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    int w;
+    int h;
+    int stride;
+    int channels;
+#ifdef RESIDUAL
+    int scaleStride;
+#else
+    int end1;
+    int end2;
+    int end3;
+    int end4;
+#endif
+} p;
+
+vec4 load4(uvec2 words) {
+    return vec4(unpackHalf2x16(words.x), unpackHalf2x16(words.y));
+}
+uvec2 store4(vec4 x) {
+    return uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
+}
+
+// Reproduce the FP16 storage boundary in registers. Drivers may fold
+// unpackHalf2x16(packHalf2x16(x)) back to x when there is no buffer store.
+vec4 roundToHalf(vec4 value) {
+    uvec4 bits = floatBitsToUint(value);
+    uvec4 mag = bits & 0x7fffffffu;
+    uvec4 rounded = (mag + 0xfffu + ((mag >> 13) & 1u)) & 0xffffe000u;
+    bvec4 subnormal = lessThan(mag, uvec4(0x38800000u));
+    if (any(subnormal)) {
+        vec4 small = roundEven(uintBitsToFloat(mag) * 16777216.0) * (1.0 / 16777216.0);
+        rounded = mix(rounded, floatBitsToUint(small), subnormal);
+    }
+    rounded = mix(rounded, uvec4(0x7f800000u), greaterThanEqual(mag, uvec4(0x477ff000u)));
+    rounded = mix(rounded, mag, greaterThan(mag, uvec4(0x7f800000u)));
+    return uintBitsToFloat((bits & 0x80000000u) | rounded);
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (id.x >= p.w || id.y >= p.h || id.z >= p.channels) return;
+    int pos = id.y * p.w + id.x;
+    int index = id.z * p.stride + pos;
+    vec4 value = load4(first[index]);
+#ifdef RESIDUAL
+    vec4 scaled = roundToHalf(value * load4(second[id.z * p.scaleStride]));
+    result[index] = store4(scaled + load4(third[index]));
+#else
+    uvec2 rhs;
+    if (id.z < p.end1) rhs = second[index];
+    else if (id.z < p.end2) rhs = third[(id.z - p.end1) * p.stride + pos];
+    else if (id.z < p.end3) rhs = fourth[(id.z - p.end2) * p.stride + pos];
+    else if (id.z < p.end4) rhs = fifth[(id.z - p.end3) * p.stride + pos];
+    else rhs = sixth[(id.z - p.end4) * p.stride + pos];
+    vec4 softplus = log(exp(min(value, vec4(10.0))) + vec4(1.0));
+    vec4 activated = roundToHalf(value * tanh(softplus));
+    result[index] = store4(activated * load4(rhs));
+#endif
+}

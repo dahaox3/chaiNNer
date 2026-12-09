@@ -156,3 +156,113 @@ test('Vulkan selects the same pixels as the whole-page CPU mask', {
         await helper.close();
     }
 });
+
+test('nested Vulkan channel slices preserve offsets, sibling contents and RGB byte order', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_GPU_TEST,
+}, async t => {
+    const sharp = deps('sharp');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-slice-test-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    const identity = '7767517\n2 2\nInput input 0 1 in0\nReLU pass 1 1 in0 out0\n';
+    const slices = [
+        '7767517', '8 15', 'Input input 0 1 in0',
+        'Split copies 1 4 in0 a b c d',
+        'Concat repeat 4 1 a b c d joined',
+        'Slice split 1 2 joined first tail -23300=2,4,8',
+        'Slice nested 1 2 tail middle last -23300=2,4,4',
+        'Clip clear 1 1 middle cleared 0=0 1=0',
+        'Concat join 3 1 first cleared last result',
+        'Slice unpack 1 3 result unused out0 rest -23300=3,7,3,2',
+    ].join('\n') + '\n';
+    for (const [name, params] of [['identity', identity], ['slices', slices]]) {
+        await fs.writeFile(path.join(root, name + '.param'), params);
+        await fs.writeFile(path.join(root, name + '.bin'), '');
+    }
+    const helper = new NativeHalftones({
+        sharp, daemonIdleTimeout: 60000, closeAllDaemons() {},
+        model: name => ({type: name.slice('opencomic-ai-'.length), upscaler: 'upscayl'}),
+        args: step => ['-m', root, '-n', step.model === 'opencomic-ai-upscale' ? 'slices' : 'identity',
+            '-t', '64', '-z', '1'],
+    }, runtime);
+    const steps = [{model: 'opencomic-ai-artifact-removal'},
+        {model: 'opencomic-ai-descreen', keepBigHalftone: {model: 'opencomic-ai-descreen-mask'}},
+        {model: 'opencomic-ai-upscale'}];
+    try {
+        for (const [width, height] of [[64, 64], [147, 101], [1, 1]]) {
+            const rgb = Buffer.alloc(width * height * 3), expected = Buffer.alloc(rgb.length);
+            for (let i = 0; i < rgb.length; i += 3) {
+                rgb[i] = i % 251;
+                rgb[i+1] = (i + 47) % 253;
+                rgb[i+2] = (i + 193) % 255;
+                // Channels 7..9 of [RGBR, 0000, BRGB].
+                expected[i+1] = rgb[i+2];
+                expected[i+2] = rgb[i];
+            }
+            const source = path.join(root, 'in.png'), dest = path.join(root, 'out.png');
+            await sharp(rgb, {raw: {width, height, channels: 3}}).png().toFile(source);
+            assert.equal(await helper.render(source, dest, steps, root, () => {}), true);
+            const output = await sharp(dest).raw().toBuffer();
+            assert.deepEqual(output, expected);
+        }
+    } finally {
+        await helper.close();
+    }
+});
+
+test('a zero-padded Vulkan convolution matches an explicit border on small and ragged tiles', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_GPU_TEST,
+}, async t => {
+    const sharp = deps('sharp');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-padding-test-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    await fs.writeFile(path.join(root, 'identity.param'), '7767517\n2 2\nInput input 0 1 in0\nReLU pass 1 1 in0 out0\n');
+    await fs.writeFile(path.join(root, 'identity.bin'), '');
+    const channels = 24, weightCount = channels * channels * 9;
+    const weights = Buffer.alloc(4 + weightCount * 4); // NCNN float32 type tag followed by OIHW weights
+    for (let out = 0; out < channels; ++out) {
+        for (const [delta, tap, value] of [[0, 4, 0.5], [1, 1, 0.25], [2, 5, 0.125], [0, 8, 0.125]]) {
+            const index = (out * channels + (out + delta) % channels) * 9 + tap;
+            weights.writeFloatLE(value, 4 + index * 4);
+        }
+    }
+    const steps = [{model: 'opencomic-ai-artifact-removal'},
+        {model: 'opencomic-ai-descreen', keepBigHalftone: {model: 'opencomic-ai-descreen-mask'}},
+        {model: 'opencomic-ai-upscale'}];
+    const inputs = [];
+    for (const [width, height] of [[15, 16], [23, 24], [37, 67], [129, 91]]) {
+        const data = Buffer.alloc(3 * width * height);
+        for (let i = 0; i < data.length; ++i) data[i] = (i * 47 + (i >>> 4)) % 251;
+        const file = path.join(root, `input-${width}x${height}.png`);
+        await sharp(data, {raw: {width, height, channels: 3}}).png().toFile(file);
+        inputs.push(file);
+    }
+    const reference = new Map();
+    for (const model of ['explicit', 'implicit']) {
+        const explicit = model === 'explicit';
+        const layers = ['Input input 0 1 in0', 'Split copies 1 8 in0 a b c d e f g h',
+            'Concat join 8 1 a b c d e f g h joined'];
+        if (explicit) layers.push('Padding border 1 1 joined padded 0=1 1=1 2=1 3=1');
+        layers.push(`Convolution spatial 1 1 ${explicit ? 'padded' : 'joined'} conv 0=${channels} 1=3 4=${explicit ? 0 : 1} 6=${weightCount}`,
+            'Slice rgb 1 2 conv out0 remainder -23300=2,3,21');
+        await fs.writeFile(path.join(root, model + '.param'),
+            ['7767517', `${layers.length} ${explicit ? 14 : 13}`, ...layers, ''].join('\n'));
+        await fs.writeFile(path.join(root, model + '.bin'), weights);
+        const helper = new NativeHalftones({
+            sharp, daemonIdleTimeout: 60000, closeAllDaemons() {},
+            model: name => ({type: name.slice('opencomic-ai-'.length), upscaler: 'upscayl'}),
+            args: step => ['-m', root, '-n', step.model === 'opencomic-ai-upscale' ? model : 'identity',
+                '-t', '64', '-z', '1'],
+        }, runtime);
+        try {
+            for (const file of inputs) {
+                const dest = path.join(root, 'out.png');
+                assert.equal(await helper.render(file, dest, steps, root, () => {}), true);
+                const rgb = await sharp(dest).raw().toBuffer();
+                if (explicit) reference.set(file, rgb);
+                else assert.deepEqual(rgb, reference.get(file));
+            }
+        } finally {
+            await helper.close();
+        }
+    }
+});

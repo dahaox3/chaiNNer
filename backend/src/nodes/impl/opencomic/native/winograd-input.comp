@@ -1,0 +1,46 @@
+// NCNN's pack4 Winograd F(4,3) input transform with implicit one-pixel zero padding.
+// Copyright 2022 Tencent. SPDX-License-Identifier: BSD-3-Clause
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+layout(binding = 0) readonly buffer Source { f16vec4 src[]; };
+layout(binding = 1) writeonly buffer Transformed { f16vec4 dst[]; };
+layout(push_constant) uniform parameter {
+    int width; int height; int inStride; int outStride;
+    int blocksX; int blocksY; int packs;
+} p;
+
+void transform(in vec4 s[6], out vec4 d[6]) {
+    const float root2 = 1.41421356237;
+    const float halfRoot2 = root2 / 2;
+    d[0] = s[0] - s[2] * 2.5 + s[4];
+    d[1] = s[4] - s[2] * 2 + s[3] * halfRoot2 - s[1] * root2;
+    d[2] = s[4] - s[2] * 2 - s[3] * halfRoot2 + s[1] * root2;
+    d[3] = s[4] - s[2] * 0.5 + s[3] * root2 - s[1] * halfRoot2;
+    d[4] = s[4] - s[2] * 0.5 - s[3] * root2 + s[1] * halfRoot2;
+    d[5] = s[1] - s[3] * 2.5 + s[5];
+}
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (id.x >= p.blocksX || id.y >= p.blocksY || id.z >= p.packs) return;
+    ivec2 start = id.xy * 4 - 1;
+    vec4 transposed[6][6];
+    [[unroll]] for (int y = 0; y < 6; ++y) {
+        vec4 row[6], transformed[6];
+        [[unroll]] for (int x = 0; x < 6; ++x) {
+            ivec2 pos = start + ivec2(x, y);
+            bool inside = uint(pos.x) < uint(p.width) && uint(pos.y) < uint(p.height);
+            row[x] = inside ? vec4(src[id.z * p.inStride + pos.y * p.width + pos.x]) : vec4(0);
+        }
+        transform(row, transformed);
+        [[unroll]] for (int i = 0; i < 6; ++i) transposed[i][y] = transformed[i];
+    }
+    int base = id.z * p.outStride + id.y * p.blocksX + id.x;
+    [[unroll]] for (int i = 0; i < 6; ++i) {
+        vec4 column[6];
+        transform(transposed[i], column);
+        [[unroll]] for (int j = 0; j < 6; ++j)
+            dst[base + (i * 6 + j) * p.packs * p.outStride] = f16vec4(column[j]);
+    }
+}

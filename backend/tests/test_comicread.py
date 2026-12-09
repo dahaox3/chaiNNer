@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import io
 import socket
 import struct
 import threading
@@ -17,6 +18,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import requests
+from PIL import Image, ImageOps
 
 from api import ExecutionOptions, NodeId, SettingsParser, registry
 from chain.cache import OutputCache
@@ -378,6 +380,38 @@ def test_alpha_and_color_roundtrip():
     np.testing.assert_allclose(decode_image(encode_image(image)), image, atol=1 / 255)
     with pytest.raises(BridgeError):
         decode_image(b"broken")
+
+
+@pytest.mark.parametrize("kind", ["rgb", "rotated", "palette", "grayscale"])
+def test_queued_pixels_match_oriented_graph_input(service, kind):
+    # The corners distinguish rotations and RGB/BGR, and alpha is not premultiplied.
+    pixels = np.arange(60, dtype=np.uint8).reshape(4, 5, 3) * 4
+    source = Image.fromarray(pixels)
+    options = {}
+    if kind == "rotated":
+        exif = Image.Exif()
+        exif[274] = 6
+        options["exif"] = exif
+    elif kind == "palette":
+        source = source.convert("P", palette=Image.Palette.ADAPTIVE)
+        options["transparency"] = 0
+    elif kind == "grayscale":
+        source = source.convert("L")
+    buf = io.BytesIO()
+    source.save(buf, format="PNG", **options)
+    data = buf.getvalue()
+    with Image.open(io.BytesIO(data)) as decoded:
+        reference = ImageOps.exif_transpose(decoded).convert(
+            "RGBA" if kind == "palette" else "RGB"
+        )
+        channels = [2, 1, 0, 3] if kind == "palette" else [2, 1, 0]
+        expected = np.array(reference)[:, :, channels].astype(np.float32) / 255
+    job = service.submit(data, uuid.uuid4().hex, 0)
+    queued = service.jobs[job["id"]].work.image
+    assert queued is not None and queued.nbytes == expected.size
+    result, _ = service.next_image()
+    assert result.dtype == np.float32 and result.flags.c_contiguous
+    np.testing.assert_array_equal(result, expected)
 
 
 def png_with_chunk(png, kind, payload):

@@ -117,7 +117,8 @@ def to_uint8(img: np.ndarray, normalized: bool = False) -> np.ndarray:
     if not normalized or img.dtype != np.float32:
         img = normalize(img)
 
-    return (img * 255).round().astype(np.uint8)
+    scaled = img * 255
+    return np.rint(scaled, out=scaled).astype(np.uint8)
 
 
 def to_uint16(img: np.ndarray, normalized: bool = False) -> np.ndarray:
@@ -132,7 +133,8 @@ def to_uint16(img: np.ndarray, normalized: bool = False) -> np.ndarray:
     if not normalized or img.dtype != np.float32:
         img = normalize(img)
 
-    return (img * 65535).round().astype(np.uint16)
+    scaled = img * 65535
+    return np.rint(scaled, out=scaled).astype(np.uint16)
 
 
 class ShiftFill(Enum):

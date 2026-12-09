@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 from collections.abc import Iterable
 from typing import Generic, TypeVar
 
@@ -121,7 +120,6 @@ class OutputCache(Generic[T]):
             if counted.hits_to_live <= 0:
                 logger.debug("Hits to live reached 0 for %s", node_id)
                 del self.__counted[node_id]
-                gc.collect()
             return value
 
         if self.parent is not None:

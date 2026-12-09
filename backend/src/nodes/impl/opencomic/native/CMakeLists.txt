@@ -25,6 +25,16 @@ FetchContent_Declare(ncnn
 )
 FetchContent_MakeAvailable(ncnn)
 
+# Compress the final RGB8 image without a runtime DLL dependency.
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "")
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "")
+set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "")
+FetchContent_Declare(libdeflate
+    GIT_REPOSITORY https://github.com/ebiggers/libdeflate.git
+    GIT_TAG 96836d7d9d10e3e0d53e6edb54eb908514e336c4 # v1.24
+)
+FetchContent_MakeAvailable(libdeflate)
+
 function(compile_shader input output)
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv.h"
         COMMAND "${GLSL_COMPILER}" -V -x ${ARGN} -o "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv.h"
@@ -36,19 +46,28 @@ compile_shader(scatter scatter)
 compile_shader(scatter mask -DOPENCOMIC_MASK=1)
 compile_shader(mask-histogram histogram)
 compile_shader(mask-components components)
+compile_shader(fused-block gate)
+compile_shader(fused-block residual -DRESIDUAL=1)
+compile_shader(winograd-input winograd-input)
 set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/gather.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/scatter.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/histogram.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/components.spv.h")
-add_executable(opencomic-halftone halftone.cpp ${shader_headers})
+set(block_headers "${CMAKE_CURRENT_BINARY_DIR}/gate.spv.h" "${CMAKE_CURRENT_BINARY_DIR}/residual.spv.h")
+set(winograd_header "${CMAKE_CURRENT_BINARY_DIR}/winograd-input.spv.h")
+add_executable(opencomic-halftone halftone.cpp rgb-png.cpp fused-block.cpp padded-convolution.cpp
+    ${shader_headers} ${block_headers} ${winograd_header})
 set_source_files_properties(halftone.cpp PROPERTIES OBJECT_DEPENDS "${shader_headers}")
+set_source_files_properties(fused-block.cpp PROPERTIES OBJECT_DEPENDS "${block_headers}")
+set_source_files_properties(padded-convolution.cpp PROPERTIES OBJECT_DEPENDS "${winograd_header}")
 target_compile_features(opencomic-halftone PRIVATE cxx_std_17)
 target_compile_options(opencomic-halftone PRIVATE /utf-8 /EHsc)
 target_compile_definitions(opencomic-halftone PRIVATE NOMINMAX)
-target_include_directories(opencomic-halftone PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(opencomic-halftone PRIVATE ncnn Vulkan::Vulkan ole32 windowscodecs)
+target_include_directories(opencomic-halftone PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${ncnn_SOURCE_DIR}/src/layer")
+target_link_libraries(opencomic-halftone PRIVATE ncnn libdeflate::libdeflate_static Vulkan::Vulkan ole32 windowscodecs)
 install(TARGETS opencomic-halftone RUNTIME DESTINATION . COMPONENT Halftone)
 install(FILES "${ncnn_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME ncnn.txt COMPONENT Halftone)
 install(FILES "${ncnn_SOURCE_DIR}/glslang/LICENSE.txt" DESTINATION licenses RENAME glslang.txt COMPONENT Halftone)
+install(FILES "${libdeflate_SOURCE_DIR}/COPYING" DESTINATION licenses RENAME libdeflate.txt COMPONENT Halftone)

@@ -26,7 +26,7 @@ from .. import io_group
         DirectoryInput("Cache Directory", must_exist=False),
         NumberInput("Cache Limit (GiB)", default=5, min=0, max=100),
     ],
-    outputs=[ImageOutput(), TextOutput("Request ID")],
+    outputs=[ImageOutput(assume_normalized=True), TextOutput("Request ID")],
     iterator_outputs=IteratorOutputInfo(outputs=[0, 1], length_type="uint"),
     kind="generator",
     side_effects=True,

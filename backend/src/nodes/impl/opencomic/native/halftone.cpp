@@ -6,6 +6,12 @@
 #include "gpu.h"
 #include "command.h"
 #include "pipeline.h"
+#include "rgb-png.h"
+#include "fused-block.h"
+#include "padded-convolution.h"
+#if NCNN_BATCH
+#include "vulkan/slice_vulkan.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -14,6 +20,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -71,6 +78,7 @@ public:
         return data;
     }
     void write(const Path& name, const ncnn::Mat& data) const {
+        if (writeFastRgbPng(name, static_cast<const uint8_t*>(data.data), data.w, data.h)) return;
         const uint32_t* rgb = (const uint32_t*)data.data;
         size_t count = size_t(data.w) * data.h;
         std::vector<BYTE> bgr(count * 3);
@@ -96,9 +104,19 @@ public:
 };
 
 class Device {
+    // The dummy image must release its allocation before its pool is destroyed.
+    std::unique_ptr<ncnn::VkBlobAllocator> pagePool;
+    size_t poolBlockBytes = 0;
 public:
+    struct SpatialKernels {
+        BlockPipelines blocks;
+        PaddedWinograd winograd;
+        explicit SpatialKernels(const ncnn::VulkanDevice* gpu) : blocks(gpu), winograd(gpu) {}
+    };
     const ncnn::VulkanDevice* gpu;
     ncnn::Option options;
+    ncnn::VkMat dummy;
+    std::optional<SpatialKernels> kernels;
     ncnn::Pipeline gather, scatter, maskChannel, histogram, components;
     explicit Device(const ncnn::VulkanDevice* device)
         : gpu(device), gather(device), scatter(device), maskChannel(device), histogram(device), components(device) {
@@ -118,13 +136,32 @@ public:
         require(gather.shader_info().push_constant_count == 8 && scatter.shader_info().push_constant_count == 9 &&
                 maskChannel.shader_info().push_constant_count == 9 && histogram.shader_info().push_constant_count == 3 &&
                 components.shader_info().push_constant_count == 5, "incompatible Vulkan shader layout");
-        options.blob_vkallocator = gpu->acquire_blob_allocator();
-        options.workspace_vkallocator = options.blob_vkallocator;
+        // These workgroups and FP16 rounding boundaries are qualified on the RTX 4070 Ti.
+        if (gpu->info.vendor_id() == 0x10de && gpu->info.device_id() == 0x2782)
+            kernels.emplace(gpu);
         options.staging_vkallocator = gpu->acquire_staging_allocator();
     }
     ~Device() {
         gpu->reclaim_staging_allocator(options.staging_vkallocator);
-        gpu->reclaim_blob_allocator(options.blob_vkallocator);
+    }
+    void preparePagePool(uint64_t largestTransformBytes) {
+        // Small tiles use NCNN's default block size. Larger slabs avoid retaining
+        // many unusable gaps between the Winograd temporaries and feature maps.
+        constexpr size_t MiB = 1024 * 1024;
+        size_t wanted = 16 * MiB;
+        while (wanted < largestTransformBytes && wanted < 256 * MiB) wanted *= 2;
+        if (wanted == poolBlockBytes || wanted == poolBlockBytes / 2) return;
+        // Only called between completed requests. No extractors or page images
+        // are live; uploads and the last tile have reached their completion fences.
+        dummy.release();
+        pagePool = std::make_unique<ncnn::VkBlobAllocator>(gpu, wanted);
+        poolBlockBytes = wanted;
+        options.blob_vkallocator = pagePool.get();
+        options.workspace_vkallocator = pagePool.get();
+        ncnn::Mat zero(1, 1, size_t(4), 1);
+        require(!zero.empty(), "could not allocate the empty mask");
+        zero.fill(0);
+        dummy = upload(zero);
     }
     ncnn::VkMat upload(const ncnn::Mat& src) const {
         ncnn::VkMat dest;
@@ -176,10 +213,51 @@ static ncnn::VkMat selectHalftones(Device& dev, const ncnn::VkMat& prediction, i
     return selection;
 }
 
+#if NCNN_BATCH
+// The pinned NCNN revision exposes offset-aware Vulkan buffer views. Share
+// ownership so extractors also see aliases when deciding on in-place edits.
+class ChannelSlice final : public ncnn::Slice_vulkan {
+public:
+    int forward(const std::vector<ncnn::VkMat>& bottom, std::vector<ncnn::VkMat>& top,
+                ncnn::VkCompute& cmd, const ncnn::Option& opt) const override {
+        const auto& input = bottom[0];
+        if (input.dims != 3 || input.n != 1 || !input.refcount || axis != 0 ||
+            !indices.empty() || slices.w != static_cast<int>(top.size()))
+            return Slice_vulkan::forward(bottom, top, cmd, opt);
+
+        const int* widths = slices;
+        const auto alignment = vkdev->info.buffer_offset_alignment();
+        const size_t channelBytes = input.cstep * input.elemsize;
+        int used = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            const int width = widths[i];
+            const int outputPack = width % 4 == 0 ? 4 : 1;
+            if (width <= 0 || outputPack != input.elempack || width / outputPack > input.c - used ||
+                (input.buffer_offset() + used * channelBytes) % alignment != 0)
+                return Slice_vulkan::forward(bottom, top, cmd, opt);
+            used += width / outputPack;
+        }
+        if (used != input.c) return Slice_vulkan::forward(bottom, top, cmd, opt);
+
+        used = 0;
+        for (size_t i = 0; i < top.size(); ++i) {
+            auto& view = top[i];
+            view = input;
+            view.c = widths[i] / input.elempack;
+            view.offset += used * channelBytes;
+            view.nstep = view.cstep * view.c; // exact descriptor range, including for nested slices
+            used += view.c;
+        }
+        return 0;
+    }
+};
+#endif
+
 class Stage {
     Device& device;
     ncnn::Net net;
     int tile, alignment, scale;
+    int transformChannels = 0;
 public:
     Stage(Device& device, const std::wstring& base, int tile, int alignment, int scale)
         : device(device), tile(tile), alignment(alignment), scale(scale) {
@@ -193,9 +271,30 @@ public:
         opt.use_int8_storage = true;
         opt.use_int8_arithmetic = false;
         net.set_vulkan_device(device.gpu);
+        if (device.kernels) {
+            device.kernels->blocks.registerLayers(net);
+            device.kernels->winograd.registerLayers(net);
+        }
+#if NCNN_BATCH
+        require(net.register_custom_layer("Slice", [](void*) -> ncnn::Layer* { return new ChannelSlice; }) == 0,
+                "could not register Vulkan channel slices");
+#endif
         require(net.load_param((base + L".param").c_str()) == 0 &&
                 net.load_model((base + L".bin").c_str()) == 0, "could not load OpenComic weights");
         require(net.opt.use_vulkan_compute && net.opt.use_fp16_storage, "unsupported network precision");
+        if (device.kernels) {
+            device.kernels->blocks.connect(net);
+            transformChannels = device.kernels->winograd.maxTransformChannels(net);
+        }
+    }
+
+    uint64_t largestTransformBytes(int width, int height) const {
+        auto blocks = [&](int length) {
+            const int extent = (std::min(length, tile + 20) + alignment - 1) / alignment * alignment;
+            return (extent + 3) / 4;
+        };
+        // F(4,3) stores 36 FP16 values per channel per 4x4 spatial block.
+        return uint64_t(blocks(width)) * blocks(height) * transformChannels * 36 * 2;
     }
 
     enum class Pass { Clean, Mask, Descreen, Upscale };
@@ -256,9 +355,6 @@ static void run(int argc, wchar_t** argv) {
         stages[i] = std::make_unique<Stage>(dev, config[0], std::stoi(config[1]),
                                             std::stoi(config[2]), std::stoi(config[3]));
     }
-    ncnn::Mat zero(1, 1, size_t(4), 1);
-    zero.fill(0);
-    const auto dummy = dev.upload(zero);
     std::cout << "ready gpu-mask" << std::endl;
     std::string source, dest, limits;
     while (std::getline(std::cin, source)) {
@@ -267,7 +363,14 @@ static void run(int argc, wchar_t** argv) {
         std::istringstream params(limits);
         require((params >> cutoff >> minPixels) && cutoff >= -1 && cutoff <= 255 && minPixels > 0,
                 "invalid mask thresholds");
-        auto input = dev.upload(images.read(std::filesystem::u8path(source)));
+        auto pixels = images.read(std::filesystem::u8path(source));
+        uint64_t largestTransform = 0;
+        for (const auto& stage : stages)
+            largestTransform = std::max(largestTransform, stage->largestTransformBytes(pixels.w, pixels.h));
+        dev.preparePagePool(largestTransform);
+        const auto& dummy = dev.dummy;
+        auto input = dev.upload(pixels);
+        pixels.release();
         auto clean = stages[0]->run(input, dummy, dummy, Stage::Pass::Clean);
         input.release();
         auto selection = selectHalftones(dev, stages[1]->run(clean, dummy, dummy, Stage::Pass::Mask), cutoff, minPixels);
