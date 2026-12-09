@@ -1,5 +1,4 @@
-// Native OpenComic RGB pipeline. Image-sized intermediates stay on Vulkan;
-// the CPU receives only the mask model's green channel for global selection.
+// Native OpenComic RGB pipeline, including whole-page halftone selection.
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -13,9 +12,9 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,6 +30,12 @@ static const uint32_t scatterShader[] = {
 };
 static const uint32_t maskShader[] = {
 #include "mask.spv.h"
+};
+static const uint32_t histogramShader[] = {
+#include "histogram.spv.h"
+};
+static const uint32_t componentsShader[] = {
+#include "components.spv.h"
 };
 
 static void require(bool value, const char* message) {
@@ -94,19 +99,25 @@ class Device {
 public:
     const ncnn::VulkanDevice* gpu;
     ncnn::Option options;
-    ncnn::Pipeline gather, scatter, maskChannel;
+    ncnn::Pipeline gather, scatter, maskChannel, histogram, components;
     explicit Device(const ncnn::VulkanDevice* device)
-        : gpu(device), gather(device), scatter(device), maskChannel(device) {
+        : gpu(device), gather(device), scatter(device), maskChannel(device), histogram(device), components(device) {
         require(gpu->info.support_fp16_storage() && gpu->info.support_int8_storage(),
                 "GPU does not support the required storage formats");
         gather.set_optimal_local_size_xyz(16, 16, 1);
         scatter.set_optimal_local_size_xyz(16, 16, 1);
         maskChannel.set_optimal_local_size_xyz(16, 16, 1);
+        // Shared histogram bins and horizontal run labels use exactly 16 x 8 lanes.
+        histogram.set_local_size_xyz(16, 8, 1);
+        components.set_local_size_xyz(16, 8, 1);
         require(gather.create(gatherShader, sizeof(gatherShader), {}) == 0 &&
                 scatter.create(scatterShader, sizeof(scatterShader), {}) == 0 &&
-                maskChannel.create(maskShader, sizeof(maskShader), {}) == 0, "cannot create Vulkan pipelines");
+                maskChannel.create(maskShader, sizeof(maskShader), {}) == 0 &&
+                histogram.create(histogramShader, sizeof(histogramShader), {}) == 0 &&
+                components.create(componentsShader, sizeof(componentsShader), {}) == 0, "cannot create Vulkan pipelines");
         require(gather.shader_info().push_constant_count == 8 && scatter.shader_info().push_constant_count == 9 &&
-                maskChannel.shader_info().push_constant_count == 9, "incompatible Vulkan shader layout");
+                maskChannel.shader_info().push_constant_count == 9 && histogram.shader_info().push_constant_count == 3 &&
+                components.shader_info().push_constant_count == 5, "incompatible Vulkan shader layout");
         options.blob_vkallocator = gpu->acquire_blob_allocator();
         options.workspace_vkallocator = options.blob_vkallocator;
         options.staging_vkallocator = gpu->acquire_staging_allocator();
@@ -135,6 +146,34 @@ static std::vector<ncnn::vk_constant_type> constants(std::initializer_list<int> 
     std::vector<ncnn::vk_constant_type> out;
     for (int v : values) { ncnn::vk_constant_type u; u.i = v; out.push_back(u); }
     return out;
+}
+
+static ncnn::VkMat selectHalftones(Device& dev, const ncnn::VkMat& prediction, int cutoff, int minPixels) {
+    const int w = prediction.w, h = prediction.h;
+    const auto& limits = dev.gpu->info.physicalDeviceProperties().limits;
+    constexpr size_t runBytes = 3 * sizeof(uint32_t);
+    require(uint64_t(w) * h * runBytes <= limits.maxStorageBufferRange &&
+            (unsigned(w) + 15) / 16 <= limits.maxComputeWorkGroupCount[0] &&
+            (unsigned(h) + 7) / 8 <= limits.maxComputeWorkGroupCount[1], "page exceeds GPU mask analysis limits");
+    auto alloc = dev.options.blob_vkallocator;
+    ncnn::VkMat bins(256, 1, sizeof(uint32_t), 1, alloc);
+    ncnn::VkMat selection(w, h, size_t(1), 1, alloc), runs(w, h, runBytes, 1, alloc);
+    require(!bins.empty() && !selection.empty() && !runs.empty() && runs.buffer_capacity() <= limits.maxStorageBufferRange,
+            "insufficient GPU buffer space for mask analysis");
+
+    ncnn::VkMat group;
+    group.w = 16; group.h = 8; group.c = 1;
+    ncnn::VkCompute cmd(dev.gpu);
+    const std::vector<ncnn::VkMat> histogramBuffers = {prediction, bins};
+    // Clear, accumulate the whole page, then turn the 256 bins into a color map.
+    for (int pass = 0; pass < 3; pass++)
+        cmd.record_pipeline(&dev.histogram, histogramBuffers, constants({w, h, pass}), pass == 1 ? prediction : group);
+    const std::vector<ncnn::VkMat> componentBuffers = {prediction, bins, selection, runs};
+    // Label horizontal runs, join their neighbors, count each component, expand the selected pixels.
+    for (int pass = 0; pass < 4; pass++)
+        cmd.record_pipeline(&dev.components, componentBuffers, constants({w, h, pass, cutoff, minPixels}), prediction);
+    require(cmd.submit_and_wait() == 0, "Vulkan mask analysis failed");
+    return selection;
 }
 
 class Stage {
@@ -211,7 +250,6 @@ static void run(int argc, wchar_t** argv) {
     require(gpu && gpu->is_valid(), "cannot open Vulkan GPU");
     Device dev(gpu);
     PngIO images;
-    Path folder(argv[1]);
     std::array<std::unique_ptr<Stage>, 4> stages;
     for (int i = 0; i < 4; i++) {
         wchar_t** config = argv + 2 + i*4;
@@ -221,31 +259,19 @@ static void run(int argc, wchar_t** argv) {
     ncnn::Mat zero(1, 1, size_t(4), 1);
     zero.fill(0);
     const auto dummy = dev.upload(zero);
-    std::cout << "ready" << std::endl;
-    std::string source, dest;
+    std::cout << "ready gpu-mask" << std::endl;
+    std::string source, dest, limits;
     while (std::getline(std::cin, source)) {
-        require(bool(std::getline(std::cin, dest)), "missing output path");
+        require(std::getline(std::cin, dest) && std::getline(std::cin, limits), "missing output path or mask thresholds");
+        int cutoff, minPixels;
+        std::istringstream params(limits);
+        require((params >> cutoff >> minPixels) && cutoff >= -1 && cutoff <= 255 && minPixels > 0,
+                "invalid mask thresholds");
         auto input = dev.upload(images.read(std::filesystem::u8path(source)));
         auto clean = stages[0]->run(input, dummy, dummy, Stage::Pass::Clean);
         input.release();
-        auto prediction = dev.download(stages[1]->run(clean, dummy, dummy, Stage::Pass::Mask));
-        const int w = clean.w, h = clean.h;
-        {
-            std::ofstream out(folder / L"prediction.raw", std::ios::binary);
-            out.write((const char*)prediction.data, size_t(w)*h);
-            out.close();
-            require(bool(out), "cannot write mask prediction");
-        }
-        prediction.release();
-        std::cout << "mask " << w << ' ' << h << std::endl;
+        auto selection = selectHalftones(dev, stages[1]->run(clean, dummy, dummy, Stage::Pass::Mask), cutoff, minPixels);
         auto screened = stages[2]->run(clean, dummy, dummy, Stage::Pass::Descreen);
-        std::string ack;
-        require(std::getline(std::cin, ack) && ack == "apply", "missing selection acknowledgment");
-        ncnn::Mat selected(w, h, size_t(1), 1);
-        require(!selected.empty(), "insufficient memory for halftone selection");
-        std::ifstream file(folder / L"selection.raw", std::ios::binary);
-        require(bool(file.read((char*)selected.data, size_t(w)*h)) && file.peek() == EOF, "invalid selection mask");
-        auto selection = dev.upload(selected);
         auto output = stages[3]->run(screened, clean, selection, Stage::Pass::Upscale);
         images.write(std::filesystem::u8path(dest), dev.download(output));
         std::cout << "done" << std::endl;

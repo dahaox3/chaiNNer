@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x=16, local_size_y=8) in;
+layout(binding=0) readonly buffer Prediction { uint8_t prediction[]; };
+layout(binding=1) buffer Histogram { uint bins[]; };
+layout(push_constant) uniform parameter { int width; int height; int pass; } p;
+
+shared uint counts[256];
+shared int peaks[256];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (p.pass == 0) {
+        bins[lane] = bins[lane + 128] = 0u;
+        return;
+    }
+    if (p.pass == 1) {
+        counts[lane] = counts[lane + 128] = 0u;
+        barrier();
+        ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+        if (pos.x < p.width && pos.y < p.height)
+            atomicAdd(counts[uint(prediction[pos.y * p.width + pos.x])], 1u);
+        barrier();
+        for (uint b = lane; b < 256; b += 128)
+            if (counts[b] != 0u) atomicAdd(bins[b], counts[b]);
+        return;
+    }
+
+    // The reference stores each radius-five mean in a Uint32Array (truncation).
+    for (int b = int(lane); b < 256; b += 128) {
+        int first = max(b - 5, 0), last = min(b + 5, 255);
+        uint sum = 0u;
+        for (int i = first; i <= last; i++) sum += bins[i];
+        counts[b] = sum / uint(last - first + 1);
+    }
+    // Every lane has finished reading bins before lane zero replaces it with the LUT.
+    memoryBarrierBuffer();
+    barrier();
+    if (lane != 0u) return;
+    bool rising = true;
+    int n = 0;
+    for (int b = 1; b < 256; b++) {
+        if (counts[b-1] > counts[b]) {
+            if (rising) peaks[n++] = b - 1;
+            rising = false;
+        } else if (counts[b-1] < counts[b]) {
+            if (b == 255 && rising) peaks[n++] = b;
+            rising = true;
+        }
+    }
+    int k = 0;
+    for (int b = 0; b < 256; b++) {
+        int closest = n == 0 ? 0 : peaks[k];
+        bins[b] = uint(closest);
+        // OpenComic assigns the current bin before advancing to the next peak.
+        if (k + 1 < n && abs(b - closest) > abs(b - peaks[k+1])) k++;
+    }
+}

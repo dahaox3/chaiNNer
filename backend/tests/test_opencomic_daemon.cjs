@@ -1,9 +1,11 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
 const {createRequire} = require('node:module');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const {checkInstalled} = require('../src/nodes/impl/opencomic/patch-daemon-tta.cjs');
-const {modelArguments} = require('../src/nodes/impl/opencomic/halftone-vulkan.cjs');
+const {modelArguments, NativeHalftones} = require('../src/nodes/impl/opencomic/halftone-vulkan.cjs');
 
 const runtime = process.env.CHAINNER_OPENCOMIC_RUNTIME || path.join(__dirname, '../src/nodes/impl/opencomic');
 const deps = createRequire(path.resolve(runtime, 'package.json'));
@@ -92,4 +94,65 @@ test('the Vulkan halftone worker uses each selected model and declines unsupport
     assert.equal(modelArguments(AI, [{...artifact, fp32: true}, descreen, upscale]), null);
     assert.equal(modelArguments(AI, [artifact, descreen, {...upscale, tta: true}]), null);
     assert.equal(modelArguments(AI, [artifact, descreen, {...upscale, model: 'local-custom'}]), null);
+});
+
+test('Vulkan selects the same pixels as the whole-page CPU mask', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_GPU_TEST,
+}, async t => {
+    const AI = deps('opencomic-ai-bin');
+    const sharp = deps('sharp');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-mask-test-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    // Identity networks pass the synthetic green-channel prediction through.
+    // A black descreen output makes the restored red channel exactly the selection mask.
+    for (const [name, layer] of [['identity', 'ReLU'], ['black', 'Clip']]) {
+        const params = '7767517\n2 2\nInput input 0 1 in0\n' +
+            layer + ' result 1 1 in0 out0' + (name === 'black' ? ' 0=0 1=0' : '') + '\n';
+        await fs.writeFile(path.join(root, name + '.param'), params);
+        await fs.writeFile(path.join(root, name + '.bin'), '');
+    }
+    const helper = new NativeHalftones({
+        sharp, daemonIdleTimeout: 60000, closeAllDaemons() {},
+        model: name => ({type: name.slice('opencomic-ai-'.length), upscaler: 'upscayl'}),
+        args: step => ['-m', root, '-n', step.model === 'opencomic-ai-descreen' ? 'black' : 'identity',
+            '-t', '64', '-z', '1'],
+    }, runtime);
+    try {
+        // Reuse one worker across page sizes and thresholds. No CPU selection
+        // method is provided, so falling back cannot accidentally pass this test.
+        const cases = [
+            {w: 50, h: 1, minPixels: 50, selected: 50},
+            {w: 50, h: 1, minPixels: 51, selected: 0},
+            {w: 2, h: 95, minPixels: 4},
+            {w: 173, h: 97, minPixels: 50, minSize: 3.25},
+            {w: 173, h: 97, minPixels: 50, minSize: 100},
+        ];
+        function toneAt(w, x, y) {
+            if (w === 50) return 128;
+            if (w === 2) return Math.floor(y / 2) % 4 === x ? 255 : 100;
+            if (x % 39 < 3 || y % 37 < 3) return 77;
+            return (Math.floor(x / 32) + Math.floor(y / 32)) % 2 ? 180 : 255;
+        }
+        for (const {w, h, minPixels, minSize = 0, selected} of cases) {
+            const prediction = Buffer.alloc(w * h), rgb = Buffer.alloc(3 * w * h);
+            for (let i = 0; i < prediction.length; i++) {
+                const x = i % w, y = Math.floor(i / w);
+                prediction[i] = toneAt(w, x, y);
+                rgb[i * 3 + 1] = prediction[i];
+                rgb[i * 3] = 255;
+            }
+            const source = path.join(root, 'input.png'), dest = path.join(root, 'out.png');
+            await sharp(rgb, {raw: {width: w, height: h, channels: 3}}).png().toFile(source);
+            const mask = {model: 'opencomic-ai-descreen-mask', minSize, minPixels};
+            const steps = [{model: 'opencomic-ai-artifact-removal'},
+                {model: 'opencomic-ai-descreen', keepBigHalftone: mask}, {model: 'opencomic-ai-upscale'}];
+            const expected = await AI.halftoneSelection(prediction, w, h, mask);
+            if (selected !== undefined) assert.equal(expected.filter(Boolean).length, selected);
+            assert.equal(await helper.render(source, dest, steps, root, () => {}), true);
+            const actual = await sharp(dest).extractChannel(0).raw().toBuffer();
+            assert.deepEqual(actual, expected);
+        }
+    } finally {
+        await helper.close();
+    }
 });

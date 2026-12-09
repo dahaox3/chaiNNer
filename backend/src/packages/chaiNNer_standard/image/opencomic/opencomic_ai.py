@@ -124,8 +124,9 @@ def custom_param(label: str):
             BoolInput("Combine Models / 合并推理", default=False)
             .with_id(COMBINE_INPUT)
             .with_docs(
-                "With Keep Big Halftones on, the Windows x64 Vulkan helper restores "
-                "selected pixels as the upscaler reads each tile. Enable all three stages, "
+                "With Keep Big Halftones on, the Windows x64 Vulkan helper analyzes the "
+                "whole-page mask on the GPU and restores selected pixels as the upscaler "
+                "reads each tile. Enable all three stages, "
                 "use compatible built-in models and a fixed tile size (e.g. 512), "
                 "and turn off TTA and Force FP32. Other masked setups use the standard pipeline. "
                 "With Keep Big Halftones off, compatible models of the same precision "

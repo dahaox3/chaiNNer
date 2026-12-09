@@ -34,10 +34,16 @@ endfunction()
 compile_shader(gather gather)
 compile_shader(scatter scatter)
 compile_shader(scatter mask -DOPENCOMIC_MASK=1)
-add_executable(opencomic-halftone halftone.cpp
+compile_shader(mask-histogram histogram)
+compile_shader(mask-components components)
+set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/gather.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/scatter.spv.h"
-    "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h")
+    "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/histogram.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/components.spv.h")
+add_executable(opencomic-halftone halftone.cpp ${shader_headers})
+set_source_files_properties(halftone.cpp PROPERTIES OBJECT_DEPENDS "${shader_headers}")
 target_compile_features(opencomic-halftone PRIVATE cxx_std_17)
 target_compile_options(opencomic-halftone PRIVATE /utf-8 /EHsc)
 target_compile_definitions(opencomic-halftone PRIVATE NOMINMAX)

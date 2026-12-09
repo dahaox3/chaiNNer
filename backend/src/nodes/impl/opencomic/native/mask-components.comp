@@ -1,0 +1,131 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x=16, local_size_y=8) in;
+layout(binding=0) readonly buffer Prediction { uint8_t prediction[]; };
+layout(binding=1) readonly buffer ColorMap { uint lut[]; };
+layout(binding=2) buffer Mask { uint8_t mask[]; };
+
+// Each horizontal run has at most 16 pixels. Only its head needs a parent
+// and a component size. Other pixels store a negative offset to their head.
+struct Run { int label; uint parent; uint size; };
+layout(std430, binding=3) buffer Components { Run runs[]; };
+layout(push_constant) uniform parameter {
+    int width; int height; int pass; int cutoff; int minPixels;
+} p;
+shared uint rowColors[128];
+
+uint mappedColor(int i) { return lut[uint(prediction[i])]; }
+
+uint majority(int x, int y) {
+    uint colors[9];
+    uint center = mappedColor(y * p.width + x);
+    if (center == 255u) return center;
+    colors[0] = center;
+    int n = 1, centerVotes = 1;
+    for (int yy = max(0, y-1); yy <= min(p.height-1, y+1); yy++)
+        for (int xx = max(0, x-1); xx <= min(p.width-1, x+1); xx++) {
+            if (xx == x && yy == y) continue;
+            uint c = mappedColor(yy * p.width + xx);
+            colors[n++] = c;
+            centerVotes += int(c == center);
+        }
+    if (2 * centerVotes >= n) return center;
+    // OpenComic breaks ties by insertion order: center first, then row-major.
+    uint winner = center;
+    int best = centerVotes;
+    for (int a = 1; a < n; a++) {
+        int votes = 0;
+        for (int b = 0; b < n; b++) votes += int(colors[a] == colors[b]);
+        if (votes > best) { best = votes; winner = colors[a]; }
+    }
+    return winner;
+}
+
+void labelRuns(ivec2 pos) {
+    bool inside = pos.x < p.width && pos.y < p.height;
+    uint c = inside ? majority(pos.x, pos.y) : 0u;
+    if (c == 255u || int(c) > p.cutoff) c = 0u;
+    int lane = int(gl_LocalInvocationIndex);
+    rowColors[lane] = c;
+    barrier();
+    if (!inside) return;
+    int i = pos.y * p.width + pos.x;
+    mask[i] = uint8_t(c);
+    if (c == 0u) { runs[i].label = 0; return; }
+    int column = int(gl_LocalInvocationID.x);
+    int offset = 0;
+    while (offset < column && rowColors[lane-offset-1] == c) offset++;
+    if (offset != 0) { runs[i].label = -offset; return; }
+    int length = 1;
+    while (column + length < 16 && rowColors[lane+length] == c) length++;
+    runs[i].label = length;
+    runs[i].parent = uint(i);
+    runs[i].size = 0u;
+}
+
+uint head(int i) { return uint(i + min(runs[i].label, 0)); }
+
+uint findRoot(uint i) {
+    for (;;) {
+        uint parent = atomicAdd(runs[i].parent, 0u);
+        if (i == parent) return i;
+        uint grandparent = atomicAdd(runs[parent].parent, 0u);
+        if (parent == grandparent) return parent;
+        atomicCompSwap(runs[i].parent, parent, grandparent);
+        i = grandparent;
+    }
+}
+
+void join(int i, int j) {
+    uint a = head(i), b = head(j);
+    for (;;) {
+        a = findRoot(a); b = findRoot(b);
+        if (a == b) return;
+        // A strict priority prevents cycles. Reversing the index bits spreads
+        // preferred roots across long rows and columns.
+        if (bitfieldReverse(a) > bitfieldReverse(b)) { uint t = a; a = b; b = t; }
+        if (atomicCompSwap(runs[b].parent, b, a) == b) return;
+    }
+}
+
+void joinNeighbors(ivec2 pos, int i) {
+    uint c = uint(mask[i]);
+    if (c == 0u) return;
+    bool start = gl_LocalInvocationID.x == 0u;
+    if (start && pos.x > 0 && uint(mask[i-1]) == c) join(i, i-1);
+    int top = i - p.width;
+    if (pos.y > 0 && uint(mask[top]) == c &&
+        (start || uint(mask[i-1]) != c || uint(mask[top-1]) != c))
+        join(i, top); // One edge per overlap of two same-color runs.
+    // The pinned JS neighbor test also accepts the row wrap for width two.
+    if (p.width == 2 && pos.x == 0 && pos.y > 0 && uint(mask[i-1]) == c) join(i, i-1);
+}
+
+void countRun(int i) {
+    int length = runs[i].label;
+    if (length <= 0) return;
+    uint root = uint(i);
+    while (root != runs[root].parent) root = runs[root].parent;
+    atomicAdd(runs[root].size, uint(length));
+    runs[i].label = int(root) + 1;
+}
+
+bool retained(int i) {
+    int label = runs[i].label;
+    if (label < 0) label = runs[i+label].label;
+    return label > 0 && runs[label-1].size >= uint(p.minPixels);
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (p.pass == 0) { labelRuns(pos); return; }
+    if (pos.x >= p.width || pos.y >= p.height) return;
+    int i = pos.y * p.width + pos.x;
+    if (p.pass == 1) { joinNeighbors(pos, i); return; }
+    if (p.pass == 2) { countRun(i); return; }
+    // copyExpandedPixels includes the clipped 3x3 neighborhood of every kept pixel.
+    for (int y = max(0, pos.y-1); y <= min(p.height-1, pos.y+1); y++)
+        for (int x = max(0, pos.x-1); x <= min(p.width-1, pos.x+1); x++)
+            if (retained(y * p.width + x)) { mask[i] = uint8_t(255); return; }
+    mask[i] = uint8_t(0);
+}

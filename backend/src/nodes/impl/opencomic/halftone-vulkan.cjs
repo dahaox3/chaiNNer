@@ -41,8 +41,7 @@ class NativeHalftones {
     constructor(ai, runtime) {
         this.ai = ai;
         this.exe = path.join(runtime, 'opencomic-halftone.exe');
-        this.available = process.platform === 'win32' && process.arch === 'x64' &&
-            typeof ai.halftoneSelection === 'function' && fs.existsSync(this.exe);
+        this.available = process.platform === 'win32' && process.arch === 'x64' && fs.existsSync(this.exe);
         this.closing = Promise.resolve();
     }
 
@@ -66,7 +65,9 @@ class NativeHalftones {
             session.diagnostic = (session.diagnostic + chunk).slice(-2048);
         });
         session.lines = readline.createInterface({input: proc.stdout, crlfDelay: Infinity})[Symbol.asyncIterator]();
-        if ((await session.lines.next()).value !== 'ready') {
+        const greeting = (await session.lines.next()).value;
+        session.gpuMask = greeting === 'ready gpu-mask';
+        if (!session.gpuMask && (greeting !== 'ready' || typeof this.ai.halftoneSelection !== 'function')) {
             this.unavailableKey = key;
             this.retryAfter = Date.now() + this.ai.daemonIdleTimeout;
             throw new Error(session.diagnostic.trim() || 'Could not load the Vulkan halftone worker.');
@@ -107,11 +108,15 @@ class NativeHalftones {
         const output = path.join(path.dirname(dest), randomUUID() + '.png');
         try {
             if (this.session?.key !== key) await this.open(key, directory, args);
-            const {proc, lines, folder} = this.session;
+            const {proc, lines, folder, gpuMask} = this.session;
             const write = data => new Promise((resolve, reject) =>
                 proc.stdin.write(data, error => error ? reject(error) : resolve()));
-            await write(source + '\n' + output + '\n');
-            let applied = false;
+            const maskOptions = steps[1].keepBigHalftone;
+            // Use the library's JavaScript rounding, including fractional size percentages.
+            const cutoff = Math.max(-1, Math.min(255, 255 - Math.round(meta.height * ((maskOptions.minSize ?? 1) / 100))));
+            const minPixels = Math.max(1, Math.min(meta.width * meta.height + 1, Math.ceil(maskOptions.minPixels ?? 50)));
+            await write(source + '\n' + output + '\n' + (gpuMask ? cutoff + ' ' + minPixels + '\n' : ''));
+            let applied = gpuMask;
             while (true) {
                 const {done, value} = await lines.next();
                 if (done) throw new Error(this.session.diagnostic.trim() || 'Vulkan worker exited during inference.');
@@ -119,8 +124,9 @@ class NativeHalftones {
                     const fraction = Number(value.slice(9));
                     if (Number.isFinite(fraction)) progress(fraction);
                 } else if (!applied && value === 'mask ' + meta.width + ' ' + meta.height) {
+                    // Previously installed helpers use the CPU selection protocol.
                     const prediction = await fsp.readFile(path.join(folder, 'prediction.raw'));
-                    const selected = await this.ai.halftoneSelection(prediction, meta.width, meta.height, steps[1].keepBigHalftone);
+                    const selected = await this.ai.halftoneSelection(prediction, meta.width, meta.height, maskOptions);
                     await fsp.writeFile(path.join(folder, 'selection.raw'), selected);
                     await write('apply\n');
                     applied = true;
