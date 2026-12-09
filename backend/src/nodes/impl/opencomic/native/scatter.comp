@@ -1,0 +1,39 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+layout(binding=0) readonly buffer Input { float16_t tile[]; };
+#ifdef OPENCOMIC_MASK
+#extension GL_EXT_shader_8bit_storage : require
+layout(binding=1) writeonly buffer Output { uint8_t page[]; };
+#else
+layout(binding=1) writeonly buffer Output { uint page[]; };
+#endif
+
+layout(push_constant) uniform parameter {
+    int tileWidth;
+    int stride;
+    int pageWidth;
+    int outLeft;
+    int outTop;
+    int width;
+    int height;
+    int cropX;
+    int cropY;
+} p;
+
+uint toByte(float v) {
+    return clamp(uint(floor(v * 255.0 + 0.5)), 0u, 255u);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.width || y >= p.height) return;
+    int source = (y + p.cropY) * p.tileWidth + x + p.cropX;
+    int dest = (p.outTop + y) * p.pageWidth + p.outLeft + x;
+#ifdef OPENCOMIC_MASK
+    page[dest] = uint8_t(toByte(float(tile[p.stride + source])));
+#else
+    uint rgb = toByte(float(tile[source])) | (toByte(float(tile[p.stride + source])) << 8) |
+               (toByte(float(tile[2 * p.stride + source])) << 16);
+    page[dest] = rgb;
+#endif
+}

@@ -124,11 +124,12 @@ def custom_param(label: str):
             BoolInput("Combine Models / 合并推理", default=False)
             .with_id(COMBINE_INPUT)
             .with_docs(
-                "Run compatible built-in OpenComic models in a single Vulkan inference. "
-                "With Keep Big Halftones enabled, the stages run separately. "
-                "CPU mask analysis overlaps GPU descreening with either setting. "
-                "The selected halftones are restored before upscaling. Model fusion "
-                "requires one precision and TTA off. Pixels near tile boundaries can differ."
+                "With Keep Big Halftones on, the Windows x64 Vulkan helper restores "
+                "selected pixels as the upscaler reads each tile. Enable all three stages, "
+                "use compatible built-in models and a fixed tile size (e.g. 512), "
+                "and turn off TTA and Force FP32. Other masked setups use the standard pipeline. "
+                "With Keep Big Halftones off, compatible models of the same precision "
+                "can share one inference graph with TTA off. Tile edges can differ in that mode."
             ),
         ),
     ],

@@ -1,0 +1,39 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(binding=0) readonly buffer Screen { uint page[]; };
+layout(binding=1) readonly buffer Clean { uint cleaned[]; };
+layout(binding=2) readonly buffer Selection { uint8_t mask[]; };
+layout(binding=3) writeonly buffer Tile { float16_t tile[]; };
+
+layout(push_constant) uniform parameter {
+    int pageWidth;
+    int stripStart;
+    int stripHeight;
+    int left;
+    int tileWidth;
+    int tileHeight;
+    int stride;
+    int restore;
+} p;
+
+int mirror(int idx, int length) {
+    if (length == 1) return 0;
+    int period = 2 * (length - 1);
+    int pos = abs(idx) % period;
+    return min(pos, period - pos);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.tileWidth || y >= p.tileHeight) return;
+    int inputIndex = (p.stripStart + mirror(y, p.stripHeight)) * p.pageWidth + mirror(p.left + x, p.pageWidth);
+    uint rgb = page[inputIndex];
+    if (p.restore != 0 && uint(mask[inputIndex]) != 0) rgb = cleaned[inputIndex];
+    int pos = y * p.tileWidth + x;
+    const float norm = 1.0 / 255.0;
+    tile[pos] = float16_t(float(rgb & 255u) * norm);
+    tile[p.stride + pos] = float16_t(float((rgb >> 8) & 255u) * norm);
+    tile[2 * p.stride + pos] = float16_t(float((rgb >> 16) & 255u) * norm);
+}

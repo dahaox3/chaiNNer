@@ -11,7 +11,8 @@
 - 勾选「保留大网点」后，可以在 **Halftone Mask / 大网点掩膜** 中选择 Fast V4 或 Fast V3。原工作流继续默认使用 Fast V3。
 - **超分**可选手动或自动倍率。手动倍率取该模型支持的最近值。自动倍率根据输入面积和 Max Input Megapixels 计算 2× 到 4× 的目标，再取模型支持的最近值。超过上限时，去伪影和去网点照常执行，只跳过超分。上限为 0 时解除限制，自动倍率仍用 2 MP 作为参考。Waifu2x 支持多次 2× 推理。Real-CUGAN 和 Waifu2x 会显示降噪级别。
 - 三步都支持自定义兼容 Upscayl 的 NCNN 权重。将同名 `.param` 和 `.bin` 放在一起，选择对应步骤的 Custom NCNN，然后选择 `.param`。自定义超分模型另填原生倍率。高级选项有分块大小、TTA 和强制 FP32，应用于已启用的步骤。
-- **合并推理**位于高级设置。它把内置 OpenComic NCNN 模型串成一张 Vulkan 推理图，在阶段之间保留 8 位取整。组合采用共同的分块对齐，接缝附近的像素可能与逐段处理略有差异。开启「保留大网点」时，无论是否勾选「合并推理」，都使用上面的掩膜流程，在超分前回填网点。执行合并时需关闭 TTA，并让所有阶段使用同一精度。停止工作流后会清理合并产生的临时权重。
+- **保留大网点 + 合并推理**可在 Windows x64 的 Vulkan 后端加速。开启去伪影、去网点和超分三个步骤，选兼容的内置模型，在高级设置中指定切块大小（例如 512），关闭 TTA 和强制 FP32。CPU 按整页掩膜选出要保留的区域，GPU 在读取超分图块时回填对应像素。四个模型复用同一个进程，各自沿用原来的分块边界。只开启「保留大网点」或当前组合不支持 GPU 回填时，节点使用常规网点处理流程。
+- 单独开启**合并推理**时，兼容的内置 OpenComic NCNN 模型可以串成一张 Vulkan 推理图。各阶段使用相同精度并保留 8 位取整，TTA 需要关闭。此模式采用共同的分块对齐，接缝附近的像素可能与逐段处理略有差异。停止工作流后会清理合并产生的临时权重。
 - OpenComic 的标准 RGB PNG 到达 Return Image 时可以直接返回。图像经过后处理或需要恢复透明度时，Return Image 会编码最终的图像。原有 PNG 缓存可以继续读取。
 - Fast V4 Preview 去伪影单独使用 FP32。此模型在随库提供的 Vulkan 后端上以默认低精度运行时，实测可能返回黑图。
 - 用在普通图片时，也可以连接 Load Image 和 Save Image。节点按 8 位 RGB 将像素传给官方后端，灰度图返回灰度。透明度单独保留，放大时线性缩放。修改图参数或模型后，停止并重新运行阅读工作流。
@@ -28,10 +29,10 @@
 
 安装脚本会调整固定版 `opencomic-ai-bin@1.6.4` 的运行顺序，让掩膜分析和去网点推理重叠。脚本也会将 `-x` 移入原生进程启动参数和守护进程的复用键。升级依赖时请核对上游的掩膜流程以及 `spawnDaemon`，并运行 `node --test backend/tests/test_opencomic_daemon.cjs`（将 `CHAINNER_OPENCOMIC_RUNTIME` 指向已准备的运行库）。
 
-适配代码位于 `backend/src/nodes/impl/opencomic`。在 Windows x64 开发机上安装 Node 和 npm 后，将脚本的 Destination 指向便携版的 `resources/opencomic-runtime`，或源码检出的 `backend/opencomic-runtime`。安装脚本在此专用目录执行 npm ci，版本以随附的 lockfile 为准。
+适配代码位于 `backend/src/nodes/impl/opencomic`。在 Windows x64 开发机上安装 Node 和 npm 后，将脚本的 Destination 指向便携版的 `resources/opencomic-runtime`，或源码检出的 `backend/opencomic-runtime`。安装脚本在此专用目录执行 npm ci，版本以随附的 lockfile 为准。加上 `-BuildHalftone` 会构建并安装 GPU 网点回填程序，需要 Visual Studio C++ x64 工具链、Git、CMake 3.24 或更新版本及 Vulkan SDK。
 
 ```powershell
-.\backend\src\nodes\impl\opencomic\install-windows.ps1 -Destination 'F:\chaiNNer-GFISRv2\resources\opencomic-runtime'
+.\backend\src\nodes\impl\opencomic\install-windows.ps1 -Destination 'F:\chaiNNer-GFISRv2\resources\opencomic-runtime' -BuildHalftone
 ```
 
 可用 `CHAINNER_OPENCOMIC_RUNTIME` 和 `CHAINNER_OPENCOMIC_MODELS` 指定其他目录。升级时核对 OpenComic 阅读器的步骤顺序、掩膜与自动倍率逻辑，同步 package.json、lockfile 和 update-catalog.cjs 的模型仓库版本。将 NODE_PATH 指向运行库的 node_modules 后运行 `node update-catalog.cjs` 重新生成目录。GitHub API 限流时，可以用 `gh api` 获取对应版本的递归 Git tree JSON，并将文件路径传给生成脚本。更新 pipeline.py 的缓存版本并运行 `pytest backend/tests/test_opencomic.py`。

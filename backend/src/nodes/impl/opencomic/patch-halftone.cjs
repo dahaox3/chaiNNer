@@ -32,6 +32,28 @@ const scheduledStage = `            const render = () => OpenComicAI.image(sourc
             else
                 await render();`;
 
+// For the native path the mask model already supplies its green channel.
+// Keep the pinned library's histogram, connected components and size cutoff.
+const nativeSelection = `class OpenComicAI {
+    static async halftoneSelection(data, width, height, options) {
+        const { mask } = await histogram({ greenChannel: data, width, height }, 5);
+        const { components } = maxComponents(mask, width, height, options.minPixels ?? 50);
+        const cutoff = 255 - Math.round(height * ((options.minSize ?? 1) / 100));
+        const selected = Buffer.alloc(width * height);
+        for (const component of components) {
+            if (component.color > cutoff) continue;
+            // copyExpandedPixels restores each selected pixel and its 8 neighbors.
+            for (const [x, y] of component.pixelsCoord) {
+                const left = Math.max(0, x - 1);
+                const right = Math.min(width, x + 2);
+                for (let row = Math.max(0, y - 1); row <= Math.min(height - 1, y + 1); row++) {
+                    selected.fill(255, row * width + left, row * width + right);
+                }
+            }
+        }
+        return selected;
+    }`;
+
 function overlapHalftoneAnalysis(source) {
     const newline = source.includes('\r\n') ? '\r\n' : '\n';
     const adapt = block => block.replaceAll('\n', newline);
@@ -39,6 +61,13 @@ function overlapHalftoneAnalysis(source) {
         [keepSignature, updatedSignature],
         [selection, scheduledSelection],
         [sequentialStage, scheduledStage],
+        ['async function loadImage(source) {', `async function loadImage(source) {
+    if (source.greenChannel instanceof Uint8Array) {
+        const { greenChannel: data, width, height } = source;
+        if (data.length !== width * height) throw new Error('Invalid halftone mask dimensions.');
+        return { data, width, height };
+    }`],
+        ['class OpenComicAI {', nativeSelection],
     ]) {
         const original = adapt(before);
         const patched = adapt(after);

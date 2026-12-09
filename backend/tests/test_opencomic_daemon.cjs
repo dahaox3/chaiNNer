@@ -3,6 +3,7 @@ const {createRequire} = require('node:module');
 const path = require('node:path');
 const test = require('node:test');
 const {checkInstalled} = require('../src/nodes/impl/opencomic/patch-daemon-tta.cjs');
+const {modelArguments} = require('../src/nodes/impl/opencomic/halftone-vulkan.cjs');
 
 const runtime = process.env.CHAINNER_OPENCOMIC_RUNTIME || path.join(__dirname, '../src/nodes/impl/opencomic');
 const deps = createRequire(path.resolve(runtime, 'package.json'));
@@ -65,4 +66,30 @@ test('a failed mask read waits for in-flight descreening before the worker clean
     const steps = [{model: descreen, keepBigHalftone: {model: mask}}];
     await assert.rejects(AI.pipeline('source.png', 'dest.png', steps), /Unreadable mask/u);
     assert.deepEqual(events, ['mask generated', 'descreen started', 'mask read', 'descreen finished']);
+});
+
+test('the Vulkan halftone worker uses each selected model and declines unsupported settings', t => {
+    const AI = deps('opencomic-ai-bin');
+    const {modelsPath} = AI;
+    t.after(() => { AI.modelsPath = modelsPath; });
+    AI.setModelsPath(__dirname);
+    const artifact = {model: 'opencomic-ai-artifact-removal-balanced-v4-preview', tileSize: 512};
+    const mask = {model: 'opencomic-ai-descreen-mask-fast-v4', tileSize: 512, minSize: 3};
+    const descreen = {model: 'opencomic-ai-descreen-hard-balanced-v4-preview', tileSize: 512, keepBigHalftone: mask};
+    const upscale = {model: 'opencomic-ai-upscale-balanced-v3', scale: 2, tileSize: 512};
+    const stages = [artifact, mask, descreen, upscale];
+    const args = modelArguments(AI, [artifact, descreen, upscale]);
+    assert.equal(args.length, 4 * stages.length);
+    for (const [i, stage] of stages.entries()) {
+        const flags = AI.args(stage);
+        assert.equal(args[i * 4], path.join(flags[flags.indexOf('-m') + 1], flags[flags.indexOf('-n') + 1]));
+        assert.equal(args[i * 4 + 1], '512');
+        assert.equal(args[i * 4 + 3], String(stage.scale || 1));
+    }
+    assert.equal(modelArguments(AI, [descreen, upscale]), null);
+    assert.equal(modelArguments(AI, [artifact, {...descreen, keepBigHalftone: null}, upscale]), null);
+    assert.equal(modelArguments(AI, [artifact, {...descreen, keepBigHalftone: {...mask, artifactRemoval: artifact}}, upscale]), null);
+    assert.equal(modelArguments(AI, [{...artifact, fp32: true}, descreen, upscale]), null);
+    assert.equal(modelArguments(AI, [artifact, descreen, {...upscale, tta: true}]), null);
+    assert.equal(modelArguments(AI, [artifact, descreen, {...upscale, model: 'local-custom'}]), null);
 });

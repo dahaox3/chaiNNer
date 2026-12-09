@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Destination)
+param([Parameter(Mandatory)][string]$Destination, [switch]$BuildHalftone)
 $ErrorActionPreference = 'Stop'
 $target = [IO.Directory]::CreateDirectory($Destination).FullName
 if (Get-ChildItem -LiteralPath $target -Force | Select-Object -First 1) {
@@ -17,6 +17,15 @@ try {
     if ($LASTEXITCODE) { throw 'OpenComic runtime installation failed.' }
     & $nodePath (Join-Path $PSScriptRoot 'patch-daemon-tta.cjs') $target
     if ($LASTEXITCODE) { throw 'Failed to patch the OpenComic runtime.' }
+    if ($BuildHalftone) {
+        $buildDir = Join-Path (Split-Path $target) 'opencomic-halftone-build'
+        & cmake -S (Join-Path $PSScriptRoot 'native') -B $buildDir -A x64 '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'
+        if ($LASTEXITCODE) { throw 'Could not configure the Vulkan halftone worker.' }
+        & cmake --build $buildDir --config Release --target opencomic-halftone --parallel
+        if ($LASTEXITCODE) { throw 'Could not build the Vulkan halftone worker.' }
+        & cmake --install $buildDir --config Release --component Halftone --prefix $target
+        if ($LASTEXITCODE) { throw 'Could not install the Vulkan halftone worker.' }
+    }
     & $nodePath -e "require('sharp'); require('opencomic-ai-bin')"
     if ($LASTEXITCODE) { throw 'The installed dependencies require a newer Node.js runtime.' }
     Copy-Item -LiteralPath $nodePath -Destination (Join-Path $target 'node.exe')

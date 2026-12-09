@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.24)
+project(opencomic_halftone LANGUAGES C CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Build the OpenComic halftone worker with MSVC for 64-bit Windows.")
+endif()
+
+find_package(Vulkan REQUIRED)
+find_program(GLSL_COMPILER NAMES glslangValidator glslang HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Use the same NCNN revision and Vulkan features as opencomic-ai-bin 1.6.4.
+include(FetchContent)
+set(NCNN_VULKAN ON CACHE BOOL "")
+set(NCNN_VULKAN_ONLINE_SPIRV ON CACHE BOOL "")
+set(NCNN_SIMPLEVK OFF CACHE BOOL "")
+set(NCNN_BUILD_WITH_STATIC_CRT ON CACHE BOOL "")
+set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "")
+foreach(option INT8 INSTALL_SDK BUILD_TOOLS BUILD_BENCHMARK BUILD_EXAMPLES BUILD_TESTS)
+    set(NCNN_${option} OFF CACHE BOOL "")
+endforeach()
+FetchContent_Declare(ncnn
+    GIT_REPOSITORY https://github.com/Tencent/ncnn.git
+    GIT_TAG a0d9f3707475de3ccb9274b7166f7c09e020d4b2
+    GIT_SUBMODULES glslang
+    GIT_SUBMODULES_RECURSE OFF
+)
+FetchContent_MakeAvailable(ncnn)
+
+function(compile_shader input output)
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv.h"
+        COMMAND "${GLSL_COMPILER}" -V -x ${ARGN} -o "${CMAKE_CURRENT_BINARY_DIR}/${output}.spv.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${input}.comp"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${input}.comp" VERBATIM)
+endfunction()
+compile_shader(gather gather)
+compile_shader(scatter scatter)
+compile_shader(scatter mask -DOPENCOMIC_MASK=1)
+add_executable(opencomic-halftone halftone.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/gather.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/scatter.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h")
+target_compile_features(opencomic-halftone PRIVATE cxx_std_17)
+target_compile_options(opencomic-halftone PRIVATE /utf-8 /EHsc)
+target_compile_definitions(opencomic-halftone PRIVATE NOMINMAX)
+target_include_directories(opencomic-halftone PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(opencomic-halftone PRIVATE ncnn Vulkan::Vulkan ole32 windowscodecs)
+install(TARGETS opencomic-halftone RUNTIME DESTINATION . COMPONENT Halftone)
+install(FILES "${ncnn_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME ncnn.txt COMPONENT Halftone)
+install(FILES "${ncnn_SOURCE_DIR}/glslang/LICENSE.txt" DESTINATION licenses RENAME glslang.txt COMPONENT Halftone)

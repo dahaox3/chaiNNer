@@ -211,3 +211,42 @@ def test_tta_changes_pixels_and_reuses_the_right_network():
     finally:
         for call in ctx.add_cleanup.call_args_list:
             call.args[0]()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CHAINNER_OPENCOMIC_GPU_TEST"),
+    reason="Optional native Vulkan runtime",
+)
+def test_masked_gpu_restore_preserves_rgb_and_releases_on_switch():
+    runtime = Path(
+        os.environ.get(
+            "CHAINNER_OPENCOMIC_RUNTIME",
+            Path(oc.__file__).resolve().parents[4] / "opencomic-runtime",
+        )
+    )
+    if not (runtime / "opencomic-halftone.exe").is_file():
+        pytest.skip("Requires the Windows Vulkan halftone helper")
+    ctx = Mock(spec=NodeContext)
+    image = np.random.default_rng(35).random((175, 193, 3), dtype=np.float32)
+    pipeline = steps(
+        artifact="opencomic-ai-artifact-removal-balanced-v4-preview",
+        descreen="opencomic-ai-descreen-hard-balanced-v4-preview",
+        mask_model="opencomic-ai-descreen-mask-fast-v4",
+        upscale="opencomic-ai-upscale-balanced-v3",
+        tile=128,
+    )
+    try:
+        expected = process_image(ctx, image, *pipeline)
+        worker = ctx.add_cleanup.call_args.args[0].__self__
+        proc = psutil.Process(worker.proc.pid)
+        result = process_image(ctx, image, *pipeline, combine_models=True)
+        helper = [
+            p for p in proc.children() if p.name().lower() == "opencomic-halftone.exe"
+        ]
+        assert len(helper) == 1
+        np.testing.assert_array_equal(result, expected)
+        np.testing.assert_array_equal(process_image(ctx, image, *pipeline), expected)
+        assert not helper[0].is_running()
+    finally:
+        for call in ctx.add_cleanup.call_args_list:
+            call.args[0]()

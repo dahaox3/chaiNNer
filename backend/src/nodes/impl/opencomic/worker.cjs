@@ -1,14 +1,16 @@
-// A private stdio worker per chaiNNer execution. The official library owns the GPU daemons.
+// Each chaiNNer execution owns its GPU processes through a private stdio worker.
 const {createRequire} = require('node:module');
 const path = require('node:path');
 const readline = require('node:readline');
 const {combineModels} = require('./merge-ncnn.cjs');
+const {NativeHalftones} = require('./halftone-vulkan.cjs');
 const {checkInstalled} = require('./patch-daemon-tta.cjs');
 const deps = createRequire(path.join(process.argv[2], 'package.json'));
 const AI = deps('opencomic-ai-bin');
 AI.setSharp(deps('sharp'));
 AI.setModelsPath(process.argv[3]);
 AI.keepIccProfile('rgb16');
+const native = new NativeHalftones(AI, process.argv[2]);
 
 const lines = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 const send = data => process.stdout.write(JSON.stringify(data) + '\n');
@@ -31,20 +33,28 @@ async function main() {
     for await (const line of lines) {
         try {
             const {source, dest, steps, combinedModelsDir} = JSON.parse(line);
+            const progress = value => send({progress: value});
+            if (await native.render(source, dest, steps, combinedModelsDir, progress)) {
+                send({done: true, backend: 'halftone-vulkan'});
+                continue;
+            }
+            await native.close();
             const pipeline = combinedModelsDir ? combineModels(AI, steps, combinedModelsDir) : steps;
             if (!ttaChecked && steps.some(step => step.tta)) {
                 checkInstalled(deps.resolve('opencomic-ai-bin'));
                 ttaChecked = true;
             }
             pipeline.forEach(registerCustom);
-            await AI.pipeline(source, dest, pipeline, progress => send({progress}));
+            await AI.pipeline(source, dest, pipeline, progress);
             send({done: true});
         } catch (error) {
             send({error: String(error.message || error)});
         }
     }
 }
-main().finally(() => AI.closeAllDaemons()).catch(error => {
+main().finally(async () => {
+    try { await native.close(); } finally { AI.closeAllDaemons(); }
+}).catch(error => {
     console.error(error);
     process.exitCode = 1;
 });
