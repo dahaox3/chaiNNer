@@ -125,9 +125,10 @@ def custom_param(label: str):
             .with_id(COMBINE_INPUT)
             .with_docs(
                 "Run compatible built-in OpenComic models in a single Vulkan inference. "
-                "With Keep Big Halftones enabled, the pipeline runs each stage separately "
-                "to restore the selected halftones. Combining requires one precision and "
-                "TTA off. Pixels near tile boundaries can differ."
+                "With Keep Big Halftones enabled, the stages run separately. "
+                "CPU mask analysis overlaps GPU descreening with either setting. "
+                "The selected halftones are restored before upscaling. Model fusion "
+                "requires one precision and TTA off. Pixels near tile boundaries can differ."
             ),
         ),
     ],

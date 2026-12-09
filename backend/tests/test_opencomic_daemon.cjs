@@ -38,3 +38,31 @@ test('TTA starts a distinct network and each mode reuses its loaded daemon', asy
     assert.notEqual(submitted[0].key, submitted[1].key);
     for (const {page} of submitted) assert.deepEqual(page, ['-i', 'page.png', '-o', 'out.png']);
 });
+
+test('a failed mask read waits for in-flight descreening before the worker cleans up', async t => {
+    const AI = deps('opencomic-ai-bin');
+    const {modelsPath, sharp} = AI;
+    t.after(() => Object.assign(AI, {modelsPath, sharp}));
+    AI.modelsPath = __dirname;
+    t.mock.method(AI, 'getModels', async () => {});
+    const mask = 'opencomic-ai-descreen-mask-fast-v4';
+    const descreen = 'opencomic-ai-descreen-hard-balanced-v4-preview';
+    const events = [];
+    t.mock.method(AI, 'image', async (_source, _destination, step) => {
+        if (step.model === mask) {
+            events.push('mask generated');
+            return;
+        }
+        assert.equal(step.model, descreen);
+        events.push('descreen started');
+        await new Promise(resolve => setImmediate(resolve));
+        events.push('descreen finished');
+    });
+    AI.sharp = () => {
+        events.push('mask read');
+        throw new Error('Unreadable mask');
+    };
+    const steps = [{model: descreen, keepBigHalftone: {model: mask}}];
+    await assert.rejects(AI.pipeline('source.png', 'dest.png', steps), /Unreadable mask/u);
+    assert.deepEqual(events, ['mask generated', 'descreen started', 'mask read', 'descreen finished']);
+});
