@@ -24,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -297,7 +298,7 @@ public:
         return uint64_t(blocks(width)) * blocks(height) * transformChannels * 36 * 2;
     }
 
-    enum class Pass { Clean, Mask, Descreen, Upscale };
+    enum class Pass { Clean, Mask, Descreen, Upscale, Combined };
     ncnn::VkMat run(const ncnn::VkMat& page, const ncnn::VkMat& cleaned, const ncnn::VkMat& mask,
                     Pass pass) const {
         const int w = page.w, h = page.h;
@@ -310,16 +311,22 @@ public:
         for (int y = 0; y < h; y += tile) {
             const int height = std::min(tile, h-y), top = std::min(10, y);
             const int th = aligned(height + top + std::min(10, h-y-height));
+            const int stripHeight = std::min(th, h-y+top);
+            // The legacy merged graph's input shader mirrors the strip only once.
+            if (pass == Pass::Combined)
+                require(th <= 2 * stripHeight - 1, "merged graph needs legacy strip padding");
             for (int x = 0; x < w; x += tile) {
                 const int width = std::min(tile, w-x), left = std::min(10, x);
                 const int tw = aligned(width + left + std::min(10, w-x-width));
+                if (pass == Pass::Combined)
+                    require(x - left + tw <= 2 * w - 1, "merged graph needs legacy tile padding");
                 ncnn::VkCompute cmd(device.gpu);
                 ncnn::VkMat input(tw, th, 3, size_t(2), 1, device.options.blob_vkallocator);
                 require(!input.empty(), "insufficient GPU memory for tile");
                 ncnn::VkMat dispatch;
                 dispatch.w = tw; dispatch.h = th; dispatch.c = 1;
                 cmd.record_pipeline(&device.gather, {page, cleaned, mask, input},
-                    constants({w, y-top, std::min(th, h-y+top), x-left, tw, th, int(input.cstep),
+                    constants({w, y-top, stripHeight, x-left, tw, th, int(input.cstep),
                                int(pass == Pass::Upscale)}), dispatch);
                 auto ex = net.create_extractor();
                 ex.set_blob_vkallocator(device.options.blob_vkallocator);
@@ -335,47 +342,62 @@ public:
                                dispatch.w, dispatch.h, left*scale, top*scale}), dispatch);
                 require(cmd.submit_and_wait() == 0, "Vulkan inference failed");
             }
-            std::cout << "progress " << (int(pass) + float(y+height)/h)/4 << std::endl;
+            const float progress = float(y+height)/h;
+            std::cout << "progress " << (pass == Pass::Combined ? progress : (int(pass) + progress)/4) << std::endl;
         }
         return output;
     }
 };
 
 static void run(int argc, wchar_t** argv) {
-    require(argc == 18, "expected scratch directory and four model configurations");
+    const bool combined = argc == 7 && std::wstring_view(argv[2]) == L"--combined";
+    require(combined || argc == 18, "expected one combined model or four halftone stages");
     int gpuId = ncnn::get_default_gpu_index();
     require(gpuId >= 0 && gpuId < ncnn::get_gpu_count(), "no Vulkan GPU");
     auto gpu = ncnn::get_gpu_device(gpuId);
     require(gpu && gpu->is_valid(), "cannot open Vulkan GPU");
     Device dev(gpu);
+    require(!combined || dev.kernels.has_value(), "combined Vulkan kernels are unavailable on this GPU");
     PngIO images;
     std::array<std::unique_ptr<Stage>, 4> stages;
-    for (int i = 0; i < 4; i++) {
-        wchar_t** config = argv + 2 + i*4;
+    const int stageCount = combined ? 1 : 4;
+    for (int i = 0; i < stageCount; i++) {
+        wchar_t** config = argv + (combined ? 3 : 2) + i*4;
         stages[i] = std::make_unique<Stage>(dev, config[0], std::stoi(config[1]),
                                             std::stoi(config[2]), std::stoi(config[3]));
     }
-    std::cout << "ready gpu-mask" << std::endl;
-    std::string source, dest, limits;
+    std::cout << (combined ? "ready combined" : "ready gpu-mask") << std::endl;
+    std::string source, dest;
     while (std::getline(std::cin, source)) {
-        require(std::getline(std::cin, dest) && std::getline(std::cin, limits), "missing output path or mask thresholds");
-        int cutoff, minPixels;
-        std::istringstream params(limits);
-        require((params >> cutoff >> minPixels) && cutoff >= -1 && cutoff <= 255 && minPixels > 0,
-                "invalid mask thresholds");
+        require(bool(std::getline(std::cin, dest)), "missing output path");
+        int cutoff = 0, minPixels = 0;
+        if (!combined) {
+            std::string limits;
+            require(bool(std::getline(std::cin, limits)), "missing mask thresholds");
+            std::istringstream params(limits);
+            require((params >> cutoff >> minPixels) && cutoff >= -1 && cutoff <= 255 && minPixels > 0,
+                    "invalid mask thresholds");
+        }
         auto pixels = images.read(std::filesystem::u8path(source));
         uint64_t largestTransform = 0;
-        for (const auto& stage : stages)
-            largestTransform = std::max(largestTransform, stage->largestTransformBytes(pixels.w, pixels.h));
+        for (int i = 0; i < stageCount; i++)
+            largestTransform = std::max(largestTransform, stages[i]->largestTransformBytes(pixels.w, pixels.h));
         dev.preparePagePool(largestTransform);
         const auto& dummy = dev.dummy;
         auto input = dev.upload(pixels);
         pixels.release();
-        auto clean = stages[0]->run(input, dummy, dummy, Stage::Pass::Clean);
+        ncnn::VkMat output;
+        if (combined) {
+            // Run the existing merged graph, including its intermediate quantizers and shared tile halo.
+            output = stages[0]->run(input, dummy, dummy, Stage::Pass::Combined);
+        } else {
+            auto clean = stages[0]->run(input, dummy, dummy, Stage::Pass::Clean);
+            input.release();
+            auto selection = selectHalftones(dev, stages[1]->run(clean, dummy, dummy, Stage::Pass::Mask), cutoff, minPixels);
+            auto screened = stages[2]->run(clean, dummy, dummy, Stage::Pass::Descreen);
+            output = stages[3]->run(screened, clean, selection, Stage::Pass::Upscale);
+        }
         input.release();
-        auto selection = selectHalftones(dev, stages[1]->run(clean, dummy, dummy, Stage::Pass::Mask), cutoff, minPixels);
-        auto screened = stages[2]->run(clean, dummy, dummy, Stage::Pass::Descreen);
-        auto output = stages[3]->run(screened, clean, selection, Stage::Pass::Upscale);
         images.write(std::filesystem::u8path(dest), dev.download(output));
         std::cout << "done" << std::endl;
     }

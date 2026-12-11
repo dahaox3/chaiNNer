@@ -34,12 +34,13 @@ async function main() {
         try {
             const {source, dest, steps, combinedModelsDir} = JSON.parse(line);
             const progress = value => send({progress: value});
-            if (await native.render(source, dest, steps, combinedModelsDir, progress)) {
-                send({done: true, backend: 'halftone-vulkan'});
+            const pipeline = combinedModelsDir ? combineModels(AI, steps, combinedModelsDir) : steps;
+            const combined = pipeline !== steps;
+            if (await native.render(source, dest, pipeline, combinedModelsDir, progress, combined)) {
+                send({done: true, backend: combined ? 'combined-vulkan' : 'halftone-vulkan'});
                 continue;
             }
             await native.close();
-            const pipeline = combinedModelsDir ? combineModels(AI, steps, combinedModelsDir) : steps;
             if (!ttaChecked && steps.some(step => step.tta)) {
                 checkInstalled(deps.resolve('opencomic-ai-bin'));
                 ttaChecked = true;

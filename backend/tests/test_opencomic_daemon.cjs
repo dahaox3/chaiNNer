@@ -6,6 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const {checkInstalled} = require('../src/nodes/impl/opencomic/patch-daemon-tta.cjs');
 const {modelArguments, NativeHalftones} = require('../src/nodes/impl/opencomic/halftone-vulkan.cjs');
+const {combineModels} = require('../src/nodes/impl/opencomic/merge-ncnn.cjs');
 
 const runtime = process.env.CHAINNER_OPENCOMIC_RUNTIME || path.join(__dirname, '../src/nodes/impl/opencomic');
 const deps = createRequire(path.resolve(runtime, 'package.json'));
@@ -264,5 +265,51 @@ test('a zero-padded Vulkan convolution matches an explicit border on small and r
         } finally {
             await helper.close();
         }
+    }
+});
+
+test('the Vulkan merged graph preserves the legacy RGB output on ragged tiles', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_COMBINED_GPU_TEST,
+}, async t => {
+    const AI = deps('opencomic-ai-bin');
+    const sharp = deps('sharp');
+    const {modelsPath, sharp: originalSharp} = AI;
+    const installedModels = process.env.CHAINNER_OPENCOMIC_MODELS;
+    assert.ok(installedModels, 'Set CHAINNER_OPENCOMIC_MODELS to the installed OpenComic weights');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-merged-test-'));
+    const models = path.join(root, 'models');
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    await fs.mkdir(models);
+    AI.setModelsPath(installedModels);
+    AI.setSharp(sharp);
+    const native = new NativeHalftones(AI, runtime);
+    const steps = [
+        {model: 'opencomic-ai-artifact-removal-balanced-v4-preview', tileSize: 64},
+        {model: 'opencomic-ai-descreen-hard-balanced-v4-preview', tileSize: 64},
+        {model: 'opencomic-ai-upscale-balanced-v3', scale: 2, tileSize: 64},
+    ];
+    try {
+        const pipeline = combineModels(AI, steps, models);
+        const fixtures = [];
+        for (const [width, height] of [[31, 47], [139, 109]]) {
+            const source = path.join(root, `source-${width}.png`);
+            const dest = path.join(root, `reference-${width}.png`);
+            const pixels = Buffer.alloc(width * height * 3);
+            for (let i = 0; i < pixels.length; ++i) pixels[i] = (i * 47 + (i >>> 4)) % 251;
+            await sharp(pixels, {raw: {width, height, channels: 3}}).png().toFile(source);
+            await AI.pipeline(source, dest, pipeline);
+            fixtures.push({source, dest, width, height});
+        }
+        for (const {source, dest, width, height} of fixtures) {
+            const output = path.join(root, `output-${width}.png`);
+            assert.equal(await native.render(source, output, pipeline, models, () => {}, true), true);
+            const actual = await sharp(output).raw().toBuffer({resolveWithObject: true});
+            assert.deepEqual([actual.info.width, actual.info.height], [width * 2, height * 2]);
+            assert.deepEqual(actual.data, await sharp(dest).raw().toBuffer());
+        }
+    } finally {
+        await native.close();
+        AI.closeAllDaemons();
+        Object.assign(AI, {modelsPath, sharp: originalSharp});
     }
 });

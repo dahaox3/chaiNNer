@@ -8,6 +8,27 @@ const {randomUUID} = require('node:crypto');
 const nativeFlags = new Set(['-m', '-n', '-t', '-A', '-s', '-z']);
 const stages = ['artifact-removal', 'descreen-mask', 'descreen', 'upscale'];
 
+function stageArguments(ai, step, type) {
+    if (!step.model || step.custom || step.tta || step.fp32 || step.iterations) return null;
+    const model = ai.model(step.model);
+    if (model.type !== type || model.upscaler !== 'upscayl' || model.scaleStrategy === 'iterative') return null;
+    // Read the actual weights, alignment, scale and tile from the official argument resolver.
+    const flags = ai.args(step);
+    const values = new Map();
+    for (let j = 0; j < flags.length; j += 2) {
+        if (!nativeFlags.has(flags[j]) || flags[j + 1] === undefined) return null;
+        values.set(flags[j], flags[j + 1]);
+    }
+    const tile = Number(values.get('-t'));
+    const alignment = Number(values.get('-A') ?? 1);
+    const scale = Number(values.get('-z'));
+    if (!Number.isInteger(tile) || tile < 32 || tile > 8192 ||
+        !Number.isInteger(alignment) || alignment < 1 || alignment > 4096 ||
+        !Number.isInteger(scale) || scale < 1 || scale > 4 || (type !== 'upscale' && scale !== 1) ||
+        Number(values.get('-s') ?? scale) !== scale || !values.get('-m') || !values.get('-n')) return null;
+    return [path.join(values.get('-m'), values.get('-n')), String(tile), String(alignment), String(scale)];
+}
+
 function modelArguments(ai, steps) {
     if (steps.length !== 3) return null;
     const [artifact, descreen, upscale] = steps;
@@ -15,24 +36,10 @@ function modelArguments(ai, steps) {
     if (!mask || mask.artifactRemoval) return null;
     const args = [];
     for (const [i, step] of [artifact, mask, descreen, upscale].entries()) {
-        if (!step.model?.startsWith('opencomic-ai-') || step.custom || step.tta || step.fp32 || step.iterations) return null;
-        const model = ai.model(step.model);
-        if (model.type !== stages[i] || model.upscaler !== 'upscayl' || model.scaleStrategy === 'iterative') return null;
-        // Use the selected weights, alignment, scale and tile from the same resolver as the official worker.
-        const flags = ai.args(step);
-        const values = new Map();
-        for (let j = 0; j < flags.length; j += 2) {
-            if (!nativeFlags.has(flags[j]) || flags[j + 1] === undefined) return null;
-            values.set(flags[j], flags[j + 1]);
-        }
-        const tile = Number(values.get('-t'));
-        const alignment = Number(values.get('-A') ?? 1);
-        const scale = Number(values.get('-z'));
-        if (!Number.isInteger(tile) || tile < 32 || tile > 8192 ||
-            !Number.isInteger(alignment) || alignment < 1 || alignment > 4096 ||
-            !Number.isInteger(scale) || scale < 1 || scale > 4 || (i < 3 && scale !== 1) ||
-            Number(values.get('-s') ?? scale) !== scale || !values.get('-m') || !values.get('-n')) return null;
-        args.push(path.join(values.get('-m'), values.get('-n')), String(tile), String(alignment), String(scale));
+        if (!step.model?.startsWith('opencomic-ai-')) return null;
+        const config = stageArguments(ai, step, stages[i]);
+        if (!config) return null;
+        args.push(...config);
     }
     return args;
 }
@@ -45,7 +52,7 @@ class NativeHalftones {
         this.closing = Promise.resolve();
     }
 
-    async open(key, directory, args) {
+    async open(key, directory, args, combined) {
         await this.close();
         this.ai.closeAllDaemons();
         const folder = await fsp.mkdtemp(path.join(directory, 'halftone-'));
@@ -67,10 +74,12 @@ class NativeHalftones {
         session.lines = readline.createInterface({input: proc.stdout, crlfDelay: Infinity})[Symbol.asyncIterator]();
         const greeting = (await session.lines.next()).value;
         session.gpuMask = greeting === 'ready gpu-mask';
-        if (!session.gpuMask && (greeting !== 'ready' || typeof this.ai.halftoneSelection !== 'function')) {
+        const ready = combined ? greeting === 'ready combined' :
+            session.gpuMask || (greeting === 'ready' && typeof this.ai.halftoneSelection === 'function');
+        if (!ready) {
             this.unavailableKey = key;
             this.retryAfter = Date.now() + this.ai.daemonIdleTimeout;
-            throw new Error(session.diagnostic.trim() || 'Could not load the Vulkan halftone worker.');
+            throw new Error(session.diagnostic.trim() || 'Could not load the OpenComic Vulkan worker.');
         }
     }
 
@@ -94,11 +103,12 @@ class NativeHalftones {
         await this.closing;
     }
 
-    async render(source, dest, steps, directory, progress) {
+    async render(source, dest, steps, directory, progress, combined = false) {
         if (!this.available || !directory || path.extname(dest).toLowerCase() !== '.png' ||
             /[\r\n]/u.test(source) || /[\r\n]/u.test(dest)) return false;
-        const args = modelArguments(this.ai, steps);
-        if (!args) return false;
+        const config = combined ? stageArguments(this.ai, steps[0], 'upscale') : modelArguments(this.ai, steps);
+        if (!config) return false;
+        const args = combined ? ['--combined', ...config] : config;
         const key = JSON.stringify([directory, ...args]);
         if (this.unavailableKey === key && Date.now() < this.retryAfter) return false;
         const meta = await this.ai.sharp(source).metadata();
@@ -107,16 +117,20 @@ class NativeHalftones {
         clearTimeout(this.idle);
         const output = path.join(path.dirname(dest), randomUUID() + '.png');
         try {
-            if (this.session?.key !== key) await this.open(key, directory, args);
+            if (this.session?.key !== key) await this.open(key, directory, args, combined);
             const {proc, lines, folder, gpuMask} = this.session;
             const write = data => new Promise((resolve, reject) =>
                 proc.stdin.write(data, error => error ? reject(error) : resolve()));
-            const maskOptions = steps[1].keepBigHalftone;
-            // Use the library's JavaScript rounding, including fractional size percentages.
-            const cutoff = Math.max(-1, Math.min(255, 255 - Math.round(meta.height * ((maskOptions.minSize ?? 1) / 100))));
-            const minPixels = Math.max(1, Math.min(meta.width * meta.height + 1, Math.ceil(maskOptions.minPixels ?? 50)));
-            await write(source + '\n' + output + '\n' + (gpuMask ? cutoff + ' ' + minPixels + '\n' : ''));
-            let applied = gpuMask;
+            const maskOptions = combined ? null : steps[1].keepBigHalftone;
+            let request = source + '\n' + output + '\n';
+            if (gpuMask) {
+                // Use the library's JavaScript rounding, including fractional size percentages.
+                const cutoff = Math.max(-1, Math.min(255, 255 - Math.round(meta.height * ((maskOptions.minSize ?? 1) / 100))));
+                const minPixels = Math.max(1, Math.min(meta.width * meta.height + 1, Math.ceil(maskOptions.minPixels ?? 50)));
+                request += cutoff + ' ' + minPixels + '\n';
+            }
+            await write(request);
+            let applied = combined || gpuMask;
             while (true) {
                 const {done, value} = await lines.next();
                 if (done) throw new Error(this.session.diagnostic.trim() || 'Vulkan worker exited during inference.');
@@ -142,7 +156,7 @@ class NativeHalftones {
         } catch (error) {
             await this.close();
             await fsp.rm(output, {force: true});
-            console.error('Using the standard OpenComic halftone pipeline for this page:', error.message);
+            console.error('Using the standard OpenComic pipeline for this page:', error.message);
             return false;
         }
     }
