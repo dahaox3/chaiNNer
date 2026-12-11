@@ -1,0 +1,89 @@
+// Reduction follows NCNN LayerNorm, copyright 2026 Futz12.
+// SPDX-License-Identifier: BSD-3-Clause
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(constant_id = 0) const int channels = 64;
+layout(binding = 0) readonly buffer Input { uvec2 source[]; };
+layout(binding = 1) readonly buffer Gamma { float16_t gamma[]; };
+layout(binding = 2) readonly buffer Beta { float16_t beta[]; };
+layout(binding = 3) writeonly buffer Output { uvec2 result[]; };
+
+layout(push_constant) uniform parameter {
+    int width;
+    int height;
+    int inputStride;
+    int outputStride;
+    float epsilon;
+} p;
+
+// A subgroup owns each spatial point. The workgroup loads and stores the
+// points together, so global FP16 pack4 accesses stay contiguous.
+const int points = 8;
+const int pitch = points + 1;
+shared float samples[channels * pitch];
+
+int sampleSlot(int channel, int point) {
+    return ((channel / 4) * pitch + point) * 4 + channel % 4;
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int pointX = int(gl_WorkGroupID.x) * points;
+    const int row = int(gl_WorkGroupID.y);
+    const int point = tid % points;
+    const int channelPack = tid / points;
+    const int spatial = row * p.width + pointX + point;
+    if (channelPack < channels / 4) {
+        uvec2 words = uvec2(0);
+        if (row < p.height && pointX + point < p.width)
+            words = source[channelPack * p.inputStride + spatial];
+        const vec4 data = vec4(unpackHalf2x16(words.x), unpackHalf2x16(words.y));
+        const int index = sampleSlot(channelPack * 4, point);
+        samples[index] = data.x;
+        samples[index + 1] = data.y;
+        samples[index + 2] = data.z;
+        samples[index + 3] = data.w;
+    }
+    barrier();
+
+    const int lane = int(gl_SubgroupInvocationID);
+    const int pixel = int(gl_SubgroupID);
+    const float center = samples[sampleSlot(0, pixel)];
+    precise float sum = 0.0;
+    precise float correction = 0.0;
+    for (int c = lane; c < channels; c += 32) {
+        const float centered = samples[sampleSlot(c, pixel)] - center;
+        precise float term = centered - correction;
+        precise float next = sum + term;
+        correction = (next - sum) - term;
+        sum = next;
+    }
+    const float mean = center + subgroupAdd(sum) / float(channels);
+
+    float squares = 0.0;
+    for (int c = lane; c < channels; c += 32) {
+        const float d = samples[sampleSlot(c, pixel)] - mean;
+        squares = fma(d, d, squares);
+    }
+    const float variance = subgroupAdd(squares) / float(channels);
+    const float factor = 1.0 / sqrt(variance + p.epsilon);
+    const float offset = -mean * factor;
+
+    for (int c = lane; c < channels; c += 32) {
+        const int index = sampleSlot(c, pixel);
+        // Keep the same FP32 fused multiply-adds as the NCNN Vulkan shaders.
+        const float normalized = fma(samples[index], factor, offset);
+        samples[index] = fma(normalized, float(gamma[c]), float(beta[c]));
+    }
+    barrier();
+
+    if (channelPack < channels / 4 && row < p.height && pointX + point < p.width) {
+        const int index = sampleSlot(channelPack * 4, point);
+        result[channelPack * p.outputStride + spatial] = uvec2(
+            packHalf2x16(vec2(samples[index], samples[index + 1])),
+            packHalf2x16(vec2(samples[index + 2], samples[index + 3])));
+    }
+}

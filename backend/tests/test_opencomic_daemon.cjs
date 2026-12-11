@@ -313,3 +313,67 @@ test('the Vulkan merged graph preserves the legacy RGB output on ragged tiles', 
         Object.assign(AI, {modelsPath, sharp: originalSharp});
     }
 });
+
+test('Vulkan channel normalization matches the two permutations and LayerNorm', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_GPU_TEST,
+}, async t => {
+    const sharp = deps('sharp');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-norm-test-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    await fs.writeFile(path.join(root, 'identity.param'), '7767517\n2 2\nInput input 0 1 in0\nReLU pass 1 1 in0 out0\n');
+    await fs.writeFile(path.join(root, 'identity.bin'), '');
+    const channels = 64;
+    const weights = Buffer.alloc(4 + channels * 6 * 4);
+    let offset = 4; // The NCNN float32 storage tag precedes the convolution weights.
+    for (let c = 0; c < channels; ++c)
+        for (let component = 0; component < 3; ++component, offset += 4)
+            weights.writeFloatLE(((c * (component + 7)) % 23 - 11) / 16, offset);
+    for (let c = 0; c < channels; ++c, offset += 4)
+        weights.writeFloatLE((c % 11 - 5) / 16, offset);
+    for (let c = 0; c < channels; ++c, offset += 4)
+        weights.writeFloatLE(0.5 + (c % 13) / 16, offset);
+    for (let c = 0; c < channels; ++c, offset += 4)
+        weights.writeFloatLE((c % 5 - 2) / 16, offset);
+    for (const name of ['separate', 'fused']) {
+        const layers = [
+            'Input input 0 1 in0',
+            'Convolution expand 1 1 in0 features 0=64 1=1 5=1 6=192',
+            'Permute channels_last 1 1 features reordered 0=3',
+            'LayerNorm normalize 1 1 reordered normalized 0=64 1=1e-6',
+            'Permute channels_first 1 1 normalized packed 0=4',
+            'Slice rgb 1 2 packed rgb unneeded -23300=2,3,61',
+            'BinaryOp scale 1 1 rgb scaled 0=2 1=1 2=0.25',
+            'BinaryOp offset 1 1 scaled out0 0=0 1=1 2=0.5',
+        ];
+        // A second consumer prevents fusion while the requested output stays the same.
+        if (name === 'separate') layers.splice(4, 0, 'ReLU extra_consumer 1 1 normalized other');
+        await fs.writeFile(path.join(root, name + '.param'),
+            ['7767517', (layers.length + ' ' + (layers.length + 1)), ...layers, ''].join('\n'));
+        await fs.writeFile(path.join(root, name + '.bin'), weights);
+    }
+    const helper = new NativeHalftones({
+        sharp, daemonIdleTimeout: 60000, closeAllDaemons() {},
+        model: name => ({type: name.slice('opencomic-ai-'.length).split(':')[0], upscaler: 'upscayl'}),
+        args: step => ['-m', root, '-n', step.model.split(':')[1] || 'identity', '-t', '64', '-z', '1'],
+    }, runtime);
+    try {
+        for (const [width, height] of [[64, 64], [143, 95]]) {
+            const rgb = Buffer.alloc(width * height * 3);
+            for (let i = 0; i < rgb.length; ++i) rgb[i] = (i * 109 + (i >>> 5)) % 256;
+            const source = path.join(root, 'input.png');
+            await sharp(rgb, {raw: {width, height, channels: 3}}).png().toFile(source);
+            const results = [];
+            for (const name of ['separate', 'fused']) {
+                const steps = [{model: 'opencomic-ai-artifact-removal'},
+                    {model: 'opencomic-ai-descreen', keepBigHalftone: {model: 'opencomic-ai-descreen-mask'}},
+                    {model: 'opencomic-ai-upscale:' + name}];
+                const dest = path.join(root, name + '.png');
+                assert.equal(await helper.render(source, dest, steps, root, () => {}), true);
+                results.push(await sharp(dest).raw().toBuffer());
+            }
+            assert.ok(results[0].equals(results[1]), 'RGB differs after normalizing ' + width + 'x' + height);
+        }
+    } finally {
+        await helper.close();
+    }
+});

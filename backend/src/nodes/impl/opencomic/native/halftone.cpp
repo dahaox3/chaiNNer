@@ -8,6 +8,7 @@
 #include "pipeline.h"
 #include "rgb-png.h"
 #include "fused-block.h"
+#include "channel-norm.h"
 #include "padded-convolution.h"
 #if NCNN_BATCH
 #include "vulkan/slice_vulkan.h"
@@ -112,14 +113,17 @@ public:
     struct SpatialKernels {
         BlockPipelines blocks;
         PaddedWinograd winograd;
-        explicit SpatialKernels(const ncnn::VulkanDevice* gpu) : blocks(gpu), winograd(gpu) {}
+        std::optional<ChannelNormPipelines> channelNorm;
+        SpatialKernels(const ncnn::VulkanDevice* gpu, bool separateStages) : blocks(gpu), winograd(gpu) {
+            if (separateStages) channelNorm.emplace(gpu);
+        }
     };
     const ncnn::VulkanDevice* gpu;
     ncnn::Option options;
     ncnn::VkMat dummy;
     std::optional<SpatialKernels> kernels;
     ncnn::Pipeline gather, scatter, maskChannel, histogram, components;
-    explicit Device(const ncnn::VulkanDevice* device)
+    Device(const ncnn::VulkanDevice* device, bool separateStages)
         : gpu(device), gather(device), scatter(device), maskChannel(device), histogram(device), components(device) {
         require(gpu->info.support_fp16_storage() && gpu->info.support_int8_storage(),
                 "GPU does not support the required storage formats");
@@ -139,7 +143,7 @@ public:
                 components.shader_info().push_constant_count == 5, "incompatible Vulkan shader layout");
         // These workgroups and FP16 rounding boundaries are qualified on the RTX 4070 Ti.
         if (gpu->info.vendor_id() == 0x10de && gpu->info.device_id() == 0x2782)
-            kernels.emplace(gpu);
+            kernels.emplace(gpu, separateStages);
         options.staging_vkallocator = gpu->acquire_staging_allocator();
     }
     ~Device() {
@@ -275,6 +279,7 @@ public:
         if (device.kernels) {
             device.kernels->blocks.registerLayers(net);
             device.kernels->winograd.registerLayers(net);
+            if (device.kernels->channelNorm) device.kernels->channelNorm->registerLayers(net);
         }
 #if NCNN_BATCH
         require(net.register_custom_layer("Slice", [](void*) -> ncnn::Layer* { return new ChannelSlice; }) == 0,
@@ -285,6 +290,7 @@ public:
         require(net.opt.use_vulkan_compute && net.opt.use_fp16_storage, "unsupported network precision");
         if (device.kernels) {
             device.kernels->blocks.connect(net);
+            if (device.kernels->channelNorm) device.kernels->channelNorm->connect(net);
             transformChannels = device.kernels->winograd.maxTransformChannels(net);
         }
     }
@@ -356,7 +362,7 @@ static void run(int argc, wchar_t** argv) {
     require(gpuId >= 0 && gpuId < ncnn::get_gpu_count(), "no Vulkan GPU");
     auto gpu = ncnn::get_gpu_device(gpuId);
     require(gpu && gpu->is_valid(), "cannot open Vulkan GPU");
-    Device dev(gpu);
+    Device dev(gpu, !combined);
     require(!combined || dev.kernels.has_value(), "combined Vulkan kernels are unavailable on this GPU");
     PngIO images;
     std::array<std::unique_ptr<Stage>, 4> stages;
