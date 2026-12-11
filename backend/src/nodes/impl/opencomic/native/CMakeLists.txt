@@ -49,6 +49,8 @@ compile_shader(mask-components components)
 compile_shader(fused-block gate)
 compile_shader(fused-block residual -DRESIDUAL=1)
 compile_shader(winograd-input winograd-input)
+compile_shader(winograd-input winograd-input-window -DOPENCOMIC_WINOGRAD_WINDOW=1)
+compile_shader(winograd-output-window winograd-output-window)
 compile_shader(channel-norm channel-norm --target-env vulkan1.1)
 set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/gather.spv.h"
@@ -57,13 +59,15 @@ set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/histogram.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/components.spv.h")
 set(block_headers "${CMAKE_CURRENT_BINARY_DIR}/gate.spv.h" "${CMAKE_CURRENT_BINARY_DIR}/residual.spv.h")
-set(winograd_header "${CMAKE_CURRENT_BINARY_DIR}/winograd-input.spv.h")
+set(winograd_headers "${CMAKE_CURRENT_BINARY_DIR}/winograd-input.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/winograd-input-window.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/winograd-output-window.spv.h")
 set(norm_header "${CMAKE_CURRENT_BINARY_DIR}/channel-norm.spv.h")
 add_executable(opencomic-halftone halftone.cpp rgb-png.cpp fused-block.cpp padded-convolution.cpp channel-norm.cpp
-    ${shader_headers} ${block_headers} ${winograd_header} ${norm_header})
+    ${shader_headers} ${block_headers} ${winograd_headers} ${norm_header})
 set_source_files_properties(halftone.cpp PROPERTIES OBJECT_DEPENDS "${shader_headers}")
 set_source_files_properties(fused-block.cpp PROPERTIES OBJECT_DEPENDS "${block_headers}")
-set_source_files_properties(padded-convolution.cpp PROPERTIES OBJECT_DEPENDS "${winograd_header}")
+set_source_files_properties(padded-convolution.cpp PROPERTIES OBJECT_DEPENDS "${winograd_headers}")
 set_source_files_properties(channel-norm.cpp PROPERTIES OBJECT_DEPENDS "${norm_header}")
 target_compile_features(opencomic-halftone PRIVATE cxx_std_17)
 target_compile_options(opencomic-halftone PRIVATE /utf-8 /EHsc)

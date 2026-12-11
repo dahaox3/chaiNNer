@@ -1,0 +1,66 @@
+// NCNN pack4 Winograd F(4,3) output transform for a window of spatial blocks.
+// Copyright 2022 Tencent. SPDX-License-Identifier: BSD-3-Clause
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const bool useMish = false;
+layout(binding = 0) readonly buffer Product { f16vec4 src[]; };
+layout(binding = 1) writeonly buffer Destination { f16vec4 dst[]; };
+layout(binding = 2) readonly buffer Bias { f16vec4 bias[]; };
+
+layout(push_constant) uniform parameter {
+    int productStride;
+    int blocksX;
+    int width;
+    int height;
+    int outStride;
+    int packs;
+    int firstBlock;
+    int blockCount;
+} p;
+
+void inverseTransform(in vec4 s[6], out vec4 d[4]) {
+    const float root2 = 1.41421356237;
+    d[0] = s[0] + s[1] + s[2] + s[3] + s[4];
+    d[1] = (s[1] - s[2]) * (root2 / 2) + (s[3] - s[4]) * root2;
+    d[2] = (s[1] + s[2]) * 0.5 + (s[3] + s[4]) * 2;
+    d[3] = s[5] + (s[1] - s[2]) * (root2 / 4) + (s[3] - s[4]) * (root2 * 2);
+}
+
+void main() {
+    int localBlock = int(gl_GlobalInvocationID.x);
+    int pack = int(gl_GlobalInvocationID.z);
+    if (localBlock >= p.blockCount || pack >= p.packs) return;
+
+    int globalBlock = p.firstBlock + localBlock;
+    int left = (globalBlock % p.blocksX) * 4;
+    int top = (globalBlock / p.blocksX) * 4;
+    int base = pack * p.productStride + localBlock;
+    int coefficientStride = p.packs * p.productStride;
+
+    vec4 transposed[4][6];
+    [[unroll]] for (int row = 0; row < 6; ++row) {
+        vec4 values[6], transformed[4];
+        [[unroll]] for (int col = 0; col < 6; ++col)
+            values[col] = vec4(src[base + (row * 6 + col) * coefficientStride]);
+        inverseTransform(values, transformed);
+        [[unroll]] for (int i = 0; i < 4; ++i) transposed[i][row] = transformed[i];
+    }
+
+    vec4 shift = vec4(bias[pack]);
+    int outputBase = pack * p.outStride + top * p.width + left;
+    [[unroll]] for (int row = 0; row < 4; ++row) {
+        vec4 transformed[4];
+        inverseTransform(transposed[row], transformed);
+        [[unroll]] for (int col = 0; col < 4; ++col) {
+            vec4 value = shift + transformed[col];
+            if (useMish) {
+                vec4 softplus = log(exp(min(value, vec4(10.0))) + vec4(1.0));
+                value = value * tanh(softplus);
+            }
+            if (top + row < p.height && left + col < p.width)
+                dst[outputBase + row * p.width + col] = f16vec4(value);
+        }
+    }
+}

@@ -8,6 +8,9 @@ layout(binding = 1) writeonly buffer Transformed { f16vec4 dst[]; };
 layout(push_constant) uniform parameter {
     int width; int height; int inStride; int outStride;
     int blocksX; int blocksY; int packs;
+#ifdef OPENCOMIC_WINOGRAD_WINDOW
+    int firstBlock; int blockCount;
+#endif
 } p;
 
 void transform(in vec4 s[6], out vec4 d[6]) {
@@ -23,7 +26,15 @@ void transform(in vec4 s[6], out vec4 d[6]) {
 
 void main() {
     ivec3 id = ivec3(gl_GlobalInvocationID);
+#ifdef OPENCOMIC_WINOGRAD_WINDOW
+    int localBlock = id.x;
+    if (localBlock >= p.blockCount || id.z >= p.packs) return;
+    int globalBlock = p.firstBlock + localBlock;
+    id.xy = ivec2(globalBlock % p.blocksX, globalBlock / p.blocksX);
+#else
     if (id.x >= p.blocksX || id.y >= p.blocksY || id.z >= p.packs) return;
+    int localBlock = id.y * p.blocksX + id.x;
+#endif
     ivec2 start = id.xy * 4 - 1;
     vec4 transposed[6][6];
     [[unroll]] for (int y = 0; y < 6; ++y) {
@@ -36,7 +47,7 @@ void main() {
         transform(row, transformed);
         [[unroll]] for (int i = 0; i < 6; ++i) transposed[i][y] = transformed[i];
     }
-    int base = id.z * p.outStride + id.y * p.blocksX + id.x;
+    int base = id.z * p.outStride + localBlock;
     [[unroll]] for (int i = 0; i < 6; ++i) {
         vec4 column[6];
         transform(transposed[i], column);

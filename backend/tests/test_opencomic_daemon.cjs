@@ -268,6 +268,67 @@ test('a zero-padded Vulkan convolution matches an explicit border on small and r
     }
 });
 
+test('Winograd windows preserve a 96-to-64 convolution across a partial final window', {
+    skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_GPU_TEST,
+}, async t => {
+    const sharp = deps('sharp');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opencomic-winograd-window-test-'));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    await fs.writeFile(path.join(root, 'identity.param'), '7767517\n2 2\nInput input 0 1 in0\nReLU pass 1 1 in0 out0\n');
+    await fs.writeFile(path.join(root, 'identity.bin'), '');
+
+    const inputChannels = 96, outputChannels = 64;
+    const expansion = Buffer.alloc(4 + inputChannels * 3 * 4);
+    for (let i = 0; i < inputChannels * 3; ++i)
+        expansion.writeFloatLE((i % 13 - 4) / 8, 4 + i * 4);
+    const weightCount = inputChannels * outputChannels * 9;
+    const convolution = Buffer.alloc(4 + (weightCount + outputChannels) * 4);
+    for (let out = 0; out < outputChannels; ++out) {
+        for (const [offset, tap, weight] of [[0, 4, 0.5], [17, 0, 0.125], [11, 8, -0.25], [25, 2, 0.125]]) {
+            const index = (out * inputChannels + (out + offset) % inputChannels) * 9 + tap;
+            convolution.writeFloatLE(weight, 4 + index * 4);
+        }
+        convolution.writeFloatLE((out % 9 - 3) / 16, 4 + (weightCount + out) * 4);
+    }
+    for (const explicit of [true, false]) {
+        const name = explicit ? 'full' : 'windowed';
+        const layers = ['Input input 0 1 in0',
+            'Convolution expand 1 1 in0 expanded 0=96 1=1 6=288'];
+        if (explicit) layers.push('Padding border 1 1 expanded padded 0=1 1=1 2=1 3=1');
+        layers.push(
+            'Convolution spatial 1 1 ' + (explicit ? 'padded' : 'expanded') +
+                ' result 0=64 1=3 4=' + (explicit ? '0' : '1') + ' 5=1 6=' + weightCount + ' 9=5',
+            'Slice rgb 1 2 result out0 discarded -23300=2,3,61');
+        await fs.writeFile(path.join(root, name + '.param'),
+            ['7767517', layers.length + ' ' + (layers.length + 1), ...layers, ''].join('\n'));
+        await fs.writeFile(path.join(root, name + '.bin'), Buffer.concat([expansion, convolution]));
+    }
+    const helper = new NativeHalftones({
+        sharp, daemonIdleTimeout: 60000, closeAllDaemons() {},
+        model: name => ({type: name.slice('opencomic-ai-'.length).split(':')[0], upscaler: 'upscayl'}),
+        args: step => ['-m', root, '-n', step.model.split(':')[1] || 'identity', '-t', '512', '-z', '1'],
+    }, runtime);
+    try {
+        const width = 417, height = 279;
+        const pixels = Buffer.alloc(width * height * 3);
+        for (let i = 0; i < pixels.length; ++i) pixels[i] = (i * 47 + (i >>> 4)) % 251;
+        const source = path.join(root, 'input.png');
+        await sharp(pixels, {raw: {width, height, channels: 3}}).png().toFile(source);
+        const results = [];
+        for (const name of ['full', 'windowed']) {
+            const steps = [{model: 'opencomic-ai-artifact-removal'},
+                {model: 'opencomic-ai-descreen', keepBigHalftone: {model: 'opencomic-ai-descreen-mask'}},
+                {model: 'opencomic-ai-upscale:' + name}];
+            const dest = path.join(root, name + '.png');
+            assert.equal(await helper.render(source, dest, steps, root, () => {}), true);
+            results.push(await sharp(dest).raw().toBuffer());
+        }
+        assert.ok(results[0].equals(results[1]));
+    } finally {
+        await helper.close();
+    }
+});
+
 test('the Vulkan merged graph preserves the legacy RGB output on ragged tiles', {
     skip: process.platform !== 'win32' || !process.env.CHAINNER_OPENCOMIC_COMBINED_GPU_TEST,
 }, async t => {
