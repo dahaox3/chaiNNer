@@ -48,6 +48,7 @@ compile_shader(mask-histogram histogram)
 compile_shader(mask-components components)
 compile_shader(fused-block gate)
 compile_shader(fused-block residual -DRESIDUAL=1)
+compile_shader(fused-block depthwise-gate -DDEPTHWISE_GATE=1)
 compile_shader(winograd-input winograd-input)
 compile_shader(winograd-input winograd-input-window -DOPENCOMIC_WINOGRAD_WINDOW=1)
 compile_shader(winograd-output-window winograd-output-window)
@@ -58,7 +59,8 @@ set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/histogram.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/components.spv.h")
-set(block_headers "${CMAKE_CURRENT_BINARY_DIR}/gate.spv.h" "${CMAKE_CURRENT_BINARY_DIR}/residual.spv.h")
+set(block_headers "${CMAKE_CURRENT_BINARY_DIR}/gate.spv.h" "${CMAKE_CURRENT_BINARY_DIR}/residual.spv.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/depthwise-gate.spv.h")
 set(winograd_headers "${CMAKE_CURRENT_BINARY_DIR}/winograd-input.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/winograd-input-window.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/winograd-output-window.spv.h")

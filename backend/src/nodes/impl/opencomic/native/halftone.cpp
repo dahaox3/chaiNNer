@@ -115,7 +115,7 @@ public:
         PaddedWinograd winograd;
         std::optional<ChannelNormPipelines> channelNorm;
         SpatialKernels(const ncnn::VulkanDevice* gpu, bool separateStages)
-            : blocks(gpu), winograd(gpu, separateStages) {
+            : blocks(gpu, separateStages), winograd(gpu, separateStages) {
             if (separateStages) channelNorm.emplace(gpu);
         }
     };

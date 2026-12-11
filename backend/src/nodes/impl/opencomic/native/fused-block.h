@@ -5,10 +5,13 @@
 
 class BlockPipelines {
 public:
-    explicit BlockPipelines(const ncnn::VulkanDevice* device);
+    BlockPipelines(const ncnn::VulkanDevice* device, bool enableDepthwiseGate);
     void registerLayers(ncnn::Net& net);
     void connect(ncnn::Net& net) const;
 
-    ncnn::Pipeline gate, residual;
+    ncnn::Pipeline gate, residual, depthwiseGate;
     bool available = false;
+
+private:
+    bool depthwiseAvailable = false;
 };

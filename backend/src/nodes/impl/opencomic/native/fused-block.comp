@@ -1,4 +1,7 @@
 #version 450
+#ifdef DEPTHWISE_GATE
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 // Inputs use NCNN's pack4 FP16 storage. Arithmetic stays in FP32, with the
 // same FP16 rounding at the removed layer boundary.
@@ -12,6 +15,12 @@ layout(binding = 3) readonly buffer Fourth { uvec2 fourth[]; };
 layout(binding = 4) readonly buffer Fifth { uvec2 fifth[]; };
 layout(binding = 5) readonly buffer Sixth { uvec2 sixth[]; };
 layout(binding = 6) writeonly buffer Result { uvec2 result[]; };
+#ifdef DEPTHWISE_GATE
+layout(binding = 7) readonly buffer WeightsX { uvec2 weightsX[]; };
+layout(binding = 8) readonly buffer BiasX { uvec2 biasX[]; };
+layout(binding = 9) readonly buffer WeightsY { uvec2 weightsY[]; };
+layout(binding = 10) readonly buffer BiasY { uvec2 biasY[]; };
+#endif
 #endif
 
 layout(push_constant) uniform parameter {
@@ -52,8 +61,63 @@ vec4 roundToHalf(vec4 value) {
     return uintBitsToFloat((bits & 0x80000000u) | rounded);
 }
 
+#ifndef RESIDUAL
+vec4 gateValue(vec4 x) {
+    vec4 softplus = log(exp(min(x, vec4(10.0))) + vec4(1.0));
+    return roundToHalf(x * tanh(softplus));
+}
+#endif
+
+#ifdef DEPTHWISE_GATE
+const ivec2 groupSize = ivec2(32, 4);
+const int halo = 5;
+// The vertical footprint is larger. Horizontal groups use a different stride.
+shared vec4 samples[groupSize.x * (groupSize.y + 2 * halo)];
+
+vec4 convolve(ivec3 id, bool alongX) {
+    const ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 axis = alongX ? ivec2(1, 0) : ivec2(0, 1);
+    const ivec2 footprint = groupSize + 2 * halo * axis;
+    const ivec2 first = ivec2(gl_WorkGroupID.xy) * groupSize - halo * axis;
+    const int pack = id.z - (alongX ? p.end3 : p.end4);
+    for (int y = lane.y; y < footprint.y; y += groupSize.y) {
+        for (int x = lane.x; x < footprint.x; x += groupSize.x) {
+            const ivec2 xy = first + ivec2(x, y);
+            vec4 value = vec4(0.0);
+            if (xy.x >= 0 && xy.x < p.w && xy.y >= 0 && xy.y < p.h) {
+                const int pos = pack * p.stride + xy.y * p.w + xy.x;
+                value = load4(alongX ? fifth[pos] : sixth[pos]);
+            }
+            samples[y * footprint.x + x] = value;
+        }
+    }
+    barrier();
+
+    const int stride = alongX ? 1 : footprint.x;
+    const int offset = lane.y * footprint.x + lane.x;
+    vec4 sum = load4(alongX ? biasX[pack] : biasY[pack]);
+    [[unroll]] for (int tap = 0; tap < 11; ++tap) {
+        const int weight = pack * 11 + tap;
+        sum = fma(samples[offset + tap * stride], load4(alongX ? weightsX[weight] : weightsY[weight]), sum);
+    }
+    return roundToHalf(sum);
+}
+#endif
+
 void main() {
     ivec3 id = ivec3(gl_GlobalInvocationID);
+#ifdef DEPTHWISE_GATE
+    // All lanes in a convolution group load the halo, including edge lanes
+    // outside the output. Only the final store is limited to the image area.
+    if (id.z >= p.end3 && id.z < p.channels) {
+        vec4 rhs = convolve(id, id.z < p.end4);
+        if (id.x < p.w && id.y < p.h) {
+            const int index = id.z * p.stride + id.y * p.w + id.x;
+            result[index] = store4(gateValue(load4(first[index])) * rhs);
+        }
+        return;
+    }
+#endif
     if (id.x >= p.w || id.y >= p.h || id.z >= p.channels) return;
     int pos = id.y * p.w + id.x;
     int index = id.z * p.stride + pos;
@@ -68,8 +132,6 @@ void main() {
     else if (id.z < p.end3) rhs = fourth[(id.z - p.end2) * p.stride + pos];
     else if (id.z < p.end4) rhs = fifth[(id.z - p.end3) * p.stride + pos];
     else rhs = sixth[(id.z - p.end4) * p.stride + pos];
-    vec4 softplus = log(exp(min(value, vec4(10.0))) + vec4(1.0));
-    vec4 activated = roundToHalf(value * tanh(softplus));
-    result[index] = store4(activated * load4(rhs));
+    result[index] = store4(gateValue(value) * load4(rhs));
 #endif
 }

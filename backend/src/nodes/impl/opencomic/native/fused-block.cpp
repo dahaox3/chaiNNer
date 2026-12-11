@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "vulkan/binaryop_vulkan.h"
 #include "vulkan/concat_vulkan.h"
+#include "vulkan/convolutiondepthwise_vulkan.h"
 #include <stdexcept>
 
 namespace {
@@ -12,6 +13,23 @@ const uint32_t gateShader[] = {
 const uint32_t residualShader[] = {
 #include "residual.spv.h"
 };
+const uint32_t depthwiseGateShader[] = {
+#include "depthwise-gate.spv.h"
+};
+
+const ncnn::ConvolutionDepthWise_vulkan* longDepthwise(const ncnn::Layer* layer, bool alongX) {
+    const auto* conv = dynamic_cast<const ncnn::ConvolutionDepthWise_vulkan*>(layer);
+    if (!conv || conv->group != 8 || conv->num_output != 8 || conv->weight_data_size != 88 ||
+        conv->dynamic_weight || conv->int8_scale_term || !conv->bias_term || conv->activation_type != 0 ||
+        conv->stride_w != 1 || conv->stride_h != 1 || conv->dilation_w != 1 || conv->dilation_h != 1 ||
+        conv->pad_value != 0 || conv->weight_data_gpu.elembits() != 16 || conv->bias_data_gpu.elembits() != 16)
+        return nullptr;
+    const int width = alongX ? 11 : 1, height = alongX ? 1 : 11;
+    const int xPad = alongX ? 5 : 0, yPad = alongX ? 0 : 5;
+    return conv->kernel_w == width && conv->kernel_h == height &&
+           conv->pad_left == xPad && conv->pad_right == xPad &&
+           conv->pad_top == yPad && conv->pad_bottom == yPad ? conv : nullptr;
+}
 
 class BlockOp final : public ncnn::BinaryOp_vulkan {
 public:
@@ -21,11 +39,14 @@ public:
     const ncnn::Layer* inner = nullptr;
     const ncnn::Layer* outer = nullptr;
     const ncnn::Layer* scale = nullptr;
+    const ncnn::ConvolutionDepthWise_vulkan* depthwiseX = nullptr;
+    const ncnn::ConvolutionDepthWise_vulkan* depthwiseY = nullptr;
 
     int forward(const std::vector<ncnn::VkMat>& in, std::vector<ncnn::VkMat>& out,
                 ncnn::VkCompute& cmd, const ncnn::Option& opt) const override {
         if (!mish && !scale) return BinaryOp_vulkan::forward(in, out, cmd, opt);
-        if (!canFuse(in, opt)) return separate(in, out, cmd, opt);
+        if (!canFuse(in, opt) || (depthwiseX && (in[4].c != 2 || in[5].c != 2)))
+            return separate(in, out, cmd, opt);
 
         const auto& x = in[0];
         auto& dst = out[0];
@@ -33,6 +54,14 @@ public:
         if (dst.empty()) return -100;
         std::vector<ncnn::VkMat> buffers = in;
         buffers.push_back(dst);
+        const auto* pipeline = scale ? &pipes.residual : &pipes.gate;
+        if (depthwiseX) {
+            buffers.push_back(depthwiseX->weight_data_gpu);
+            buffers.push_back(depthwiseX->bias_data_gpu);
+            buffers.push_back(depthwiseY->weight_data_gpu);
+            buffers.push_back(depthwiseY->bias_data_gpu);
+            pipeline = &pipes.depthwiseGate;
+        }
         std::vector<ncnn::vk_constant_type> params(scale ? 5 : 8);
         params[0].i = x.w;
         params[1].i = x.h;
@@ -47,7 +76,7 @@ public:
                 params[3 + i].i = channels;
             }
         }
-        cmd.record_pipeline(scale ? &pipes.residual : &pipes.gate, buffers, params, dst);
+        cmd.record_pipeline(pipeline, buffers, params, dst);
         return 0;
     }
 
@@ -80,7 +109,16 @@ private:
         ncnn::VkMat activated;
         int rc = mish->forward(in[0], activated, cmd, opt);
         if (rc) return rc;
-        rc = inner->forward({in[2], in[3], in[4], in[5]}, first, cmd, opt);
+        std::vector<ncnn::VkMat> pieces = {in[2], in[3], in[4], in[5]};
+        if (depthwiseX) {
+            pieces[2].release();
+            pieces[3].release();
+            rc = depthwiseX->forward(in[4], pieces[2], cmd, opt);
+            if (rc) return rc;
+            rc = depthwiseY->forward(in[5], pieces[3], cmd, opt);
+            if (rc) return rc;
+        }
+        rc = inner->forward(pieces, first, cmd, opt);
         if (rc) return rc;
         std::vector<ncnn::VkMat> joined(1);
         rc = outer->forward({in[1], first[0]}, joined, cmd, opt);
@@ -93,8 +131,8 @@ ncnn::Layer* makeBlockOp(void* data) {
 }
 }
 
-BlockPipelines::BlockPipelines(const ncnn::VulkanDevice* device)
-    : gate(device), residual(device) {
+BlockPipelines::BlockPipelines(const ncnn::VulkanDevice* device, bool enableDepthwiseGate)
+    : gate(device), residual(device), depthwiseGate(device) {
     const auto& limits = device->info.physicalDeviceProperties().limits;
     if (limits.maxPerStageDescriptorStorageBuffers < 7 || limits.maxDescriptorSetStorageBuffers < 7) return;
     gate.set_local_size_xyz(32, 4, 1);
@@ -103,6 +141,12 @@ BlockPipelines::BlockPipelines(const ncnn::VulkanDevice* device)
                 residual.create(residualShader, sizeof(residualShader), {}) == 0 &&
                 gate.shader_info().push_constant_count == 8 && gate.shader_info().binding_count == 7 &&
                 residual.shader_info().push_constant_count == 5 && residual.shader_info().binding_count == 4;
+    if (!available || !enableDepthwiseGate ||
+        limits.maxPerStageDescriptorStorageBuffers < 11 || limits.maxDescriptorSetStorageBuffers < 11) return;
+    depthwiseGate.set_local_size_xyz(32, 4, 1);
+    depthwiseAvailable = depthwiseGate.create(depthwiseGateShader, sizeof(depthwiseGateShader), {}) == 0 &&
+                         depthwiseGate.shader_info().push_constant_count == 8 &&
+                         depthwiseGate.shader_info().binding_count == 11;
 }
 
 void BlockPipelines::registerLayers(ncnn::Net& net) {
@@ -143,6 +187,16 @@ void BlockPipelines::connect(ncnn::Net& net) const {
             op.outer = outer;
             op.bottoms = {mish->bottoms[0], outer->bottoms[0], inner->bottoms[0],
                           inner->bottoms[1], inner->bottoms[2], inner->bottoms[3]};
+            if (depthwiseAvailable) {
+                const auto* x = longDepthwise(producer(inner->bottoms[2], "ConvolutionDepthWise", 1), true);
+                const auto* y = longDepthwise(producer(inner->bottoms[3], "ConvolutionDepthWise", 1), false);
+                if (x && y) {
+                    op.depthwiseX = x;
+                    op.depthwiseY = y;
+                    op.bottoms[4] = x->bottoms[0];
+                    op.bottoms[5] = y->bottoms[0];
+                }
+            }
         } else if (op.op_type == ncnn::BinaryOp::Operation_ADD) {
             auto* scale = static_cast<const BlockOp*>(producer(b[0], "BinaryOp", 2));
             if (!scale || scale->with_scalar || scale->op_type != ncnn::BinaryOp::Operation_MUL ||
