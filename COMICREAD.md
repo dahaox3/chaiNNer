@@ -52,11 +52,12 @@ The bridge never accepts filesystem paths, model paths or remote image URLs.
 | Route | Request / response |
 | --- | --- |
 | `GET /v1/status` | Protocol version, workflow fingerprint, paused state and queue length |
-| `POST /v1/jobs` | multipart `image`, unique `request_id` (20–80 URL-safe characters), optional numeric `priority` (0 highest); returns `{id,state,cached,error}` |
+| `POST /v1/jobs` | multipart `image`, unique `request_id` (20–80 URL-safe characters), optional numeric `priority` (0 highest). Returns `{id,state,cached,error,cache_ticket?}` |
 | `GET /v1/jobs/{id}` | Job state. With `wait_while=queued` or `wait_while=processing`, waits up to two seconds for a state change when a wait slot is available. |
 | `GET /v1/jobs/{id}/result` | PNG bytes; 409 until ready |
 | `POST /v1/jobs/{id}/priority` | JSON `{priority: number}`; affects queued work |
 | `DELETE /v1/jobs/{id}` | Cancels this subscriber, including uploads not yet received |
+| `GET /v1/cache/{ticket}` | Cached PNG for the same original, or 404 if unavailable. Creates no subscription |
 | `DELETE /v1/cache` | Clears managed PNG files when no queued or active work exists |
 
 Responses are 200 on success; malformed uploads return 400, wrong tokens 401,
@@ -64,7 +65,9 @@ unknown/expired jobs 404, unavailable results or conflicts 409, excessive upload
 413, and a full queue 429. Bodies on failure are JSON `{error: string}`. Uploads
 are limited to 64 MiB and decoded input to 40 million pixels. The queue holds up
 to eight distinct images, with two slots reserved for priority 0 (visible pages).
-Matching content shares inference but has independent subscriber IDs. One
+Each new image reserves its queue position before decoding. Two uploads can
+decode concurrently, including at most one preload. Matching content shares
+decoding and inference across independent subscriber IDs. One
 subscriber cancelling does not cancel another. An active GPU
 operation is allowed to finish and populate the disk cache after cancellation.
 
@@ -72,6 +75,14 @@ New readers use a binary body when status advertises `binary_upload: true`.
 POST the original image bytes as `application/octet-stream` to
 `/v1/jobs?request_id=<id>&priority=<number>`. Both upload formats share the same
 limits, deduplication and cache keys.
+
+Ready jobs may include a random 32-character hexadecimal `cache_ticket` when
+their result is in the disk cache. A reader can associate this ticket with the
+same immutable source Blob for this workflow. Never reuse it based on URL alone.
+The same listener access rules apply to ticket reads. The service keeps at most
+2,048 tickets in memory, independent of job lifetime. On 404, resubmit the
+original. Cache clear and service restart invalidate all tickets. A missing
+ticket keeps the ordinary upload path available to older clients and servers.
 
 When status advertises `wait_for_state: true`, LAN readers can wait for state
 changes over HTTP. The service permits four concurrent state waits to leave slots
@@ -97,7 +108,8 @@ removes owned files with this name pattern; unrelated files are preserved.
 Keep `main` as the upstream mirror and merge it into `gfisrv2-support`. The bridge
 is isolated from model implementations. The small generic execution extensions
 are an opt-in `Generator.streaming` flag, a read-only
-`NodeContext.execution_fingerprint` property, optional streaming progress data,
+`NodeContext.execution_fingerprint` property, a default-off
+`NodeContext.accepts_native_png` flag, optional streaming progress data,
 and reliable cleanup after every execution exit. Existing node APIs default to
 their previous behavior. `api.Aborted` and the executor now share one exception.
 Service runs initialize the receiver once and reload static workflow inputs rather

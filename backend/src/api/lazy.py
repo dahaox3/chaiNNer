@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from asyncio import AbstractEventLoop
+from asyncio import AbstractEventLoop, run_coroutine_threadsafe
 from collections.abc import Callable, Coroutine
 from typing import Any, Generic, TypeVar
 
@@ -60,17 +60,14 @@ class Lazy(Generic[T]):
 
     @staticmethod
     def from_coroutine(
-        coroutine: Coroutine[Any, Any, T], loop: AbstractEventLoop
+        coroutine: Coroutine[Any, Any, T] | Callable[[], Coroutine[Any, Any, T]],
+        loop: AbstractEventLoop,
     ) -> Lazy[T]:
         def supplier() -> T:
-            task = loop.create_task(coroutine)
-
-            while not task.done():
-                if task.cancelled():
-                    raise ValueError("Task was cancelled")
-                time.sleep(0.001)
-
-            return task.result()
+            # Lazy inputs are consumed by a node on a worker thread. Wake the
+            # event loop immediately and sleep until this specific task finishes.
+            task = coroutine() if callable(coroutine) else coroutine
+            return run_coroutine_threadsafe(task, loop).result()
 
         return Lazy(supplier)
 

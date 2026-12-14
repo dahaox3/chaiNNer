@@ -4,8 +4,10 @@ from pathlib import Path
 
 import numpy as np
 
-from api import NodeContext
+import navi
+from api import BaseOutput, NodeContext
 from nodes.groups import Condition, if_enum_group, if_group
+from nodes.impl.native_png import NativePng
 from nodes.impl.opencomic.pipeline import (
     ADVANCED_INPUT,
     COMBINE_INPUT,
@@ -28,6 +30,33 @@ from nodes.properties.inputs import (
 from nodes.properties.outputs import ImageOutput
 
 from .. import opencomic_group
+
+
+class OpenComicOutput(BaseOutput[np.ndarray | NativePng]):
+    """The GUI only needs dimensions when Return Image consumes the PNG."""
+
+    def __init__(self):
+        self.pixels = ImageOutput(
+            image_type="Image { channels: Input0.channels }", assume_normalized=True
+        )
+        super().__init__(
+            self.pixels.output_type,
+            self.pixels.label,
+            associated_type=np.ndarray | NativePng,
+        )
+
+    def enforce(self, value: object) -> np.ndarray | NativePng:
+        return value if isinstance(value, NativePng) else self.pixels.enforce(value)
+
+    def get_broadcast_data(self, value: np.ndarray | NativePng):
+        if isinstance(value, NativePng):
+            return {"height": value.height, "width": value.width, "channels": 3}
+        return self.pixels.get_broadcast_data(value)
+
+    def get_broadcast_type(self, value: np.ndarray | NativePng):
+        if isinstance(value, NativePng):
+            return navi.Image(width=value.width, height=value.height, channels=3)
+        return self.pixels.get_broadcast_type(value)
 
 
 def model_input(stage: str, label: str, default: str):
@@ -134,11 +163,7 @@ def custom_param(label: str):
             ),
         ),
     ],
-    outputs=[
-        ImageOutput(
-            image_type="Image { channels: Input0.channels }", assume_normalized=True
-        )
-    ],
+    outputs=[OpenComicOutput()],
     node_context=True,
 )
 def opencomic_ai_node(
@@ -163,7 +188,7 @@ def opencomic_ai_node(
     tta: bool,
     fp32: bool,
     combine: bool,
-) -> np.ndarray:
+) -> np.ndarray | NativePng:
     h, w = image.shape[:2]
     steps, factor = steps_for(
         w,

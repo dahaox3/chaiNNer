@@ -138,6 +138,11 @@ class NodeContext(Progress, ABC):
         return ""
 
     @property
+    def accepts_native_png(self) -> bool:
+        """Whether this node's only consumer accepts encoded RGB PNG output."""
+        return False
+
+    @property
     @abstractmethod
     def settings(self) -> SettingsParser:
         """

@@ -4,19 +4,22 @@ import hashlib
 import os
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
+import cv2
 import numpy as np
 import psutil
 import pytest
 
 from api import Aborted, NodeContext, Progress
+from nodes.impl.native_png import NativePng, write_input_png
 from nodes.impl.opencomic import pipeline as oc
 from nodes.impl.opencomic.runtime import process_image
 
 
 def steps(**changes):
-    args = {
+    args: dict[str, Any] = {
         "width": 1000,
         "height": 1000,
         "artifact": oc.OFF,
@@ -39,9 +42,33 @@ def steps(**changes):
     return oc.steps_for(**(args | changes))
 
 
+def pixels(result: np.ndarray | NativePng) -> np.ndarray:
+    assert isinstance(result, np.ndarray)
+    return result
+
+
+@pytest.mark.parametrize("channels", [1, 3, 4])
+def test_native_input_png_is_exact_across_strips(tmp_path, channels):
+    image = np.random.default_rng(108).random((405, 943, channels), dtype=np.float32)
+    image[0, :255, 0] = (np.arange(255, dtype=np.float32) + 0.5) / 255
+    image = image[:, ::-1]
+    image.setflags(write=False)
+    expected = np.rint(image[:, :, :3] * 255).astype(np.uint8)
+    if channels == 1:
+        expected = np.repeat(expected, 3, axis=2)
+        image = image[:, :, 0]
+    path = tmp_path / "input.png"
+    write_input_png(path, image)
+    data = path.read_bytes()
+    assert NativePng.from_worker(data, 943, 405) is not None
+    np.testing.assert_array_equal(
+        cv2.imdecode(np.frombuffer(data, np.uint8), 1), expected
+    )
+
+
 def test_reader_order_mask_and_bypass():
     image = np.array([[0.123456]], np.float32)
-    assert process_image(None, image, *steps()) is image
+    assert process_image(Mock(spec=NodeContext), image, *steps()) is image
     passes, factor = steps(descreen=oc.DESCREEN)
     assert factor == 1
     mask = passes[0]["keepBigHalftone"]
@@ -159,13 +186,13 @@ def test_native_worker_reuse_cancel_and_alpha():
     image = np.random.default_rng(42).random((95, 103, 4), dtype=np.float32)
     passes, scale = steps(descreen=oc.DESCREEN)
     try:
-        output = process_image(ctx, image, passes, scale)
+        output = pixels(process_image(ctx, image, passes, scale))
         np.testing.assert_array_equal(output[:, :, 3], image[:, :, 3])
         worker = ctx.add_cleanup.call_args.args[0].__self__
         proc = psutil.Process(worker.proc.pid)
         native = proc.children(recursive=True)
         assert native
-        output = process_image(ctx, image[:, :, 0], passes, scale)
+        output = pixels(process_image(ctx, image[:, :, 0], passes, scale))
         assert output.shape == image.shape[:2]
         assert set(native) & set(proc.children(recursive=True))
         ctx.check_aborted.side_effect = Aborted()
@@ -187,7 +214,7 @@ def test_tta_changes_pixels_and_reuses_the_right_network():
     off = steps(upscale=oc.UPSCALE)
     on = steps(upscale=oc.UPSCALE, tta=True)
     try:
-        plain = process_image(ctx, image, *off)
+        plain = pixels(process_image(ctx, image, *off))
         worker = ctx.add_cleanup.call_args.args[0].__self__
         proc = psutil.Process(worker.proc.pid)
 
@@ -200,13 +227,13 @@ def test_tta_changes_pixels_and_reuses_the_right_network():
 
         original = native_networks()
         assert len(original) == 1 and "-x" not in original[0].cmdline()
-        augmented = process_image(ctx, image, *on)
+        augmented = pixels(process_image(ctx, image, *on))
         networks = set(native_networks())
         assert len(networks) == 2
         assert any("-x" in child.cmdline() for child in networks)
         assert np.any(plain != augmented)
-        np.testing.assert_array_equal(process_image(ctx, image, *on), augmented)
-        np.testing.assert_array_equal(process_image(ctx, image, *off), plain)
+        np.testing.assert_array_equal(pixels(process_image(ctx, image, *on)), augmented)
+        np.testing.assert_array_equal(pixels(process_image(ctx, image, *off)), plain)
         assert set(native_networks()) == networks
     finally:
         for call in ctx.add_cleanup.call_args_list:
@@ -241,16 +268,25 @@ def test_masked_gpu_restore_preserves_rgb_and_releases_on_switch(height, width):
         tile=128,
     )
     try:
-        expected = process_image(ctx, image, *pipeline)
+        expected = pixels(process_image(ctx, image, *pipeline))
         worker = ctx.add_cleanup.call_args.args[0].__self__
         proc = psutil.Process(worker.proc.pid)
-        result = process_image(ctx, image, *pipeline, combine_models=True)
+        result = pixels(process_image(ctx, image, *pipeline, combine_models=True))
         helper = [
             p for p in proc.children() if p.name().lower() == "opencomic-halftone.exe"
         ]
         assert len(helper) == 1
         np.testing.assert_array_equal(result, expected)
-        np.testing.assert_array_equal(process_image(ctx, image, *pipeline), expected)
+        ctx.execution_fingerprint = "reader"
+        ctx.accepts_native_png = True
+        encoded = process_image(ctx, image, *pipeline, combine_models=True)
+        assert isinstance(encoded, NativePng)
+        decoded = cv2.imdecode(np.frombuffer(encoded.data, np.uint8), cv2.IMREAD_COLOR)
+        np.testing.assert_array_equal(decoded, np.rint(expected * 255).astype(np.uint8))
+        # Switching back to the normal worker must restore pixel delivery.
+        np.testing.assert_array_equal(
+            pixels(process_image(ctx, image, *pipeline)), expected
+        )
         assert not helper[0].is_running()
     finally:
         for call in ctx.add_cleanup.call_args_list:

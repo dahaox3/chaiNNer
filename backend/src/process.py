@@ -34,7 +34,7 @@ from api import (
 from chain.cache import CacheStrategy, OutputCache, StaticCaching, get_cache_strategies
 from chain.chain import Chain, CollectorNode, FunctionNode, GeneratorNode, Node
 from chain.input import EdgeInput, Input, InputMap
-from chain.service import service_fingerprint
+from chain.service import png_return_nodes, service_fingerprint
 from events import EventConsumer, InputsDict, NodeBroadcastData
 from logger import logger
 from progress_controller import Aborted, ProgressController, ProgressToken
@@ -380,6 +380,7 @@ class _ExecutorNodeContext(NodeContext):
         storage_dir: Path,
         send_progress: Callable[[NodeId, float], None] | None = None,
         execution_fingerprint: str = "",
+        png_outputs: frozenset[NodeId] = frozenset(),
     ) -> None:
         super().__init__()
 
@@ -392,10 +393,15 @@ class _ExecutorNodeContext(NodeContext):
         self._send_progress_fn = send_progress
         self._current_node_id: NodeId | None = None
         self._execution_fingerprint = execution_fingerprint
+        self._png_outputs = png_outputs
 
     @property
     def execution_fingerprint(self) -> str:
         return self._execution_fingerprint
+
+    @property
+    def accepts_native_png(self) -> bool:
+        return self._current_node_id in self._png_outputs
 
     def bind_node(self, node_id: NodeId) -> None:
         """Bind this context to a specific node for progress reporting."""
@@ -464,6 +470,9 @@ class Executor:
         self.send_broadcast_data: bool = send_broadcast_data
         self.options: ExecutionOptions = options
         self._execution_fingerprint = service_fingerprint(chain, options)
+        self._png_outputs = (
+            png_return_nodes(chain) if self._execution_fingerprint else frozenset()
+        )
         # A service snapshot must load current weights/settings instead of
         # inheriting possibly stale individual-node previews from the GUI.
         self.node_cache: OutputCache[NodeOutput] = OutputCache(
@@ -594,7 +603,7 @@ class Executor:
 
             if input_index in lazy:
                 return Lazy.from_coroutine(
-                    self.__resolve_node_input(assigned_inputs[input_index]), self.loop
+                    lambda: self.__resolve_node_input(node_input), self.loop
                 )
 
             return await self.__resolve_node_input(node_input)
@@ -635,6 +644,7 @@ class Executor:
                 self._storage_dir,
                 send_progress=self.__send_custom_progress,
                 execution_fingerprint=self._execution_fingerprint,
+                png_outputs=self._png_outputs,
             )
             self.__context_cache[node.data.schema_id] = context
 

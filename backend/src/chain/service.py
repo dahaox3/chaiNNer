@@ -6,13 +6,35 @@ import hashlib
 import json
 from pathlib import Path
 
-from api import ExecutionOptions, NodeId, registry
+from api import ExecutionOptions, InputId, NodeId, registry
 
 from .chain import Chain, GeneratorNode
 
 RECEIVE = "chainner:image:receive_image"
 RETURN = "chainner:image:return_image"
 VERSION = "comicread-bridge-1"
+
+
+def png_return_nodes(chain: Chain) -> frozenset[NodeId]:
+    """Only the final image, optionally selected by Conditional, can stay encoded."""
+    result: set[NodeId] = set()
+    pending = [(node.id, InputId(0)) for node in chain.nodes_with_schema_id(RETURN)]
+    seen: set[NodeId] = set()
+    while pending:
+        target, input_id = pending.pop()
+        edge = chain.edge_to(target, input_id)
+        if edge is None:
+            continue
+        source = edge.source.id
+        if source in seen or len(chain.edges_from(source)) != 1:
+            continue  # A preview, second consumer or other branch may need pixels.
+        seen.add(source)
+        schema = chain.nodes[source].schema_id
+        if schema == "chainner:image:opencomic_ai":
+            result.add(source)
+        elif schema == "chainner:utility:conditional":
+            pending.extend((source, InputId(i)) for i in (1, 2))
+    return frozenset(result)
 
 
 def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
@@ -70,6 +92,7 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
     for node_id, node in sorted(chain.nodes.items()):
         values = chain.inputs.inputs.get(node_id, {})
         is_opencomic = node.schema_id == "chainner:image:opencomic_ai"
+        version = None
         if is_opencomic:
             from nodes.impl.opencomic.pipeline import (
                 ADVANCED_INPUT,
@@ -82,18 +105,7 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
             if COMBINE_INPUT in values and not values[COMBINE_INPUT]:
                 # Old workflows had no Combine Models input; reuse their PNGs.
                 values = {i: value for i, value in values.items() if i != COMBINE_INPUT}
-        nodes.append(
-            (
-                node_id,
-                node.schema_id,
-                sorted(values.items()),
-                sorted(
-                    (e.source.id, e.source.output_id, e.target.input_id)
-                    for e in chain.edges_to(node_id)
-                ),
-            )
-        )
-        if is_opencomic:
+
             # Older TTA-on results were produced without augmentation. Preserve
             # the existing disk cache for graphs that cannot enable TTA.
             uses_tta = all(
@@ -107,6 +119,18 @@ def service_fingerprint(chain: Chain, options: ExecutionOptions) -> str:
             )
             if uses_combine:
                 version = (*version, COMBINE_CACHE_VERSION)
+        nodes.append(
+            (
+                node_id,
+                node.schema_id,
+                sorted(values.items()),
+                sorted(
+                    (e.source.id, e.source.output_id, e.target.input_id)
+                    for e in chain.edges_to(node_id)
+                ),
+            )
+        )
+        if version is not None:
             nodes.append(("opencomic", version))
         for node_input in node.data.inputs:
             if node_input.kind == "file":

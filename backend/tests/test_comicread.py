@@ -13,29 +13,32 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from ipaddress import IPv4Interface
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
 import numpy as np
 import pytest
 import requests
 from PIL import Image, ImageOps
 
-from api import ExecutionOptions, NodeId, SettingsParser, registry
+from api import ExecutionOptions, InputId, NodeId, OutputId, SettingsParser, registry
 from chain.cache import OutputCache
-from chain.chain import FunctionNode
+from chain.chain import Edge, EdgeSource, EdgeTarget, FunctionNode
 from chain.json import parse_json
-from chain.service import service_fingerprint
+from chain.service import png_return_nodes, service_fingerprint
 from events import EventQueue
 from nodes.impl.comicread import (
     BridgeError,
     ImageCache,
     ImageService,
+    _decode_pixels,
     decode_image,
     encode_image,
     lan_interface,
     return_image,
 )
-from nodes.impl.native_png import get_native_png, remember_native_png
+from nodes.impl.native_png import NativePng, get_native_png, remember_native_png
 from process import (
     ExecutionId,
     Executor,
@@ -98,7 +101,9 @@ def upload(service, data=None, identifier=None, priority=0):
     )
 
 
-def test_optional_lan_listener_reuses_local_work_and_keeps_the_token(tmp_path):
+def test_optional_lan_listener_reuses_local_work_and_keeps_the_token(
+    tmp_path, monkeypatch
+):
     assert str(lan_interface("192.168.1.2/24")) == "192.168.1.2/24"
     for address in ("0.0.0.0/0", "192.168.1.2/8", "8.8.8.8/24"):
         with pytest.raises(ValueError, match="private IPv4"):
@@ -106,6 +111,9 @@ def test_optional_lan_listener_reuses_local_work_and_keeps_the_token(tmp_path):
 
     # Use two loopback addresses in CI. The launch configuration separately
     # checks that the opt-in address belongs to a private LAN.
+    monkeypatch.setattr(
+        socket, "getfqdn", Mock(side_effect=AssertionError("unexpected DNS lookup"))
+    )
     service = ImageService(
         0,
         TOKEN,
@@ -157,6 +165,9 @@ def test_optional_lan_listener_reuses_local_work_and_keeps_the_token(tmp_path):
             )
             assert client.delete(base + f"/jobs/{identifier}", timeout=2).ok
             assert api(service, f"/jobs/{shared['id']}", "DELETE").ok
+            cached = client.get(base + f"/cache/{shared['cache_ticket']}", timeout=2)
+            assert cached.content == result.content
+            assert not service.jobs
             assert upload(service).json()["cached"]
     finally:
         service.close()
@@ -264,6 +275,64 @@ def test_binary_and_multipart_subscribers_share_inference(service):
     assert api(service, f"/jobs/{identifier}/result").content == image_bytes()
 
 
+def test_cache_ticket_survives_job_release_but_not_cache_clear(service):
+    data = image_bytes()
+    job = upload(service, data).json()
+    assert "cache_ticket" not in job
+    image, request_id = service.next_image()
+    return_image(image, request_id)
+    route = f"/jobs/{job['id']}"
+    ready = api(service, route).json()
+    ticket = ready["cache_ticket"]
+    assert api(service, route).json()["cache_ticket"] == ticket
+    assert api(service, route, "DELETE").ok
+    assert not service.jobs and not service.works
+    url = f"/cache/{ticket}"
+    with requests.Session() as client:
+        client.trust_env = False
+        assert (
+            client.get(
+                f"http://127.0.0.1:{service.port}/v1{url}", timeout=2
+            ).status_code
+            == 401
+        )
+    result = api(service, url)
+    assert result.content == data and result.headers["Content-Type"] == "image/png"
+    assert not service.jobs and not service.works
+    assert api(service, f"/cache/{uuid.uuid4().hex}").status_code == 404
+    # No caller can address a stored PNG by its file name.
+    assert api(service, f"/cache/{request_id.split(':')[1]}").status_code == 404
+    assert api(service, "/cache", "DELETE").ok
+    assert api(service, url).status_code == 404
+
+
+def test_cache_ticket_bound_eviction_and_disk_hits(service, monkeypatch):
+    monkeypatch.setattr("nodes.impl.comicread.MAX_CACHE_TICKETS", 2)
+    data = image_bytes(0.25)
+    service.cache.limit = len(data)
+    first = upload(service, data).json()["id"]
+    image, request_id = service.next_image()
+    return_image(image, request_id)
+    first_ticket = api(service, f"/jobs/{first}").json()["cache_ticket"]
+    assert api(service, f"/jobs/{first}", "DELETE").ok
+    hit = None
+    for _ in range(2):
+        hit = upload(service, data).json()
+        assert hit["cached"]
+        assert api(service, f"/jobs/{hit['id']}", "DELETE").ok
+    assert api(service, f"/cache/{first_ticket}").status_code == 404
+    assert hit is not None
+    route = f"/cache/{hit['cache_ticket']}"
+    assert api(service, route).content == data
+    service.cache.put("a" * 64, data)
+    assert api(service, route).status_code == 404
+    service.cache.limit = 0
+    job = upload(service, image_bytes(0.5)).json()
+    image, request_id = service.next_image()
+    return_image(image, request_id)
+    assert "cache_ticket" not in api(service, f"/jobs/{job['id']}").json()
+
+
 def test_cache_index_overwrite_restart_and_external_deletion(tmp_path):
     cache = ImageCache(tmp_path, 9)
     a, b, c = "a" * 64, "b" * 64, "c" * 64
@@ -278,6 +347,73 @@ def test_cache_index_overwrite_restart_and_external_deletion(tmp_path):
     (tmp_path / f"{c}.png").unlink()
     cache.put(b, b"bbbb")
     assert cache.total_size == 5
+
+
+def test_preload_decode_does_not_block_foreground_or_cancellation(service, monkeypatch):
+    from nodes.impl import comicread
+
+    slow, visible = image_bytes(0.1), image_bytes(0.9)
+    started, release = threading.Event(), threading.Event()
+
+    def decode(data):
+        if data == slow:
+            started.set()
+            assert release.wait(6)
+        return _decode_pixels(data)
+
+    monkeypatch.setattr(comicread, "_decode_pixels", decode)
+    identifier = uuid.uuid4().hex
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(upload, service, slow, identifier, 3)
+        try:
+            assert started.wait(2)
+            assert api(service, "/status").json()["queued"] == 1
+            assert api(service, "/cache", "DELETE").status_code == 409
+            assert upload(service, visible).status_code == 200
+            image, request = pool.submit(service.next_image).result(timeout=2)
+            np.testing.assert_array_equal(image, decode_image(visible))
+            return_image(image, request)
+            assert api(service, f"/jobs/{identifier}", "DELETE").status_code == 200
+        finally:
+            release.set()
+        assert pending.result().status_code == 409
+    assert api(service, "/status").json()["queued"] == 0
+    assert len(service.works) == 1
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_concurrent_uploads_share_decode_and_validation(service, monkeypatch, valid):
+    from nodes.impl import comicread
+
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def decode(data):
+        calls.append(data)
+        started.set()
+        assert release.wait(6)
+        return _decode_pixels(data)
+
+    monkeypatch.setattr(comicread, "_decode_pixels", decode)
+    data = image_bytes() if valid else b"invalid"
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(upload, service, data, uuid.uuid4().hex, 3)
+        try:
+            assert started.wait(2)
+            second = pool.submit(upload, service, data)
+            with service.condition:
+                assert service.condition.wait_for(lambda: len(service.jobs) == 2, 2)
+                assert not second.done()
+        finally:
+            release.set()
+        assert (
+            first.result().status_code
+            == second.result().status_code
+            == (200 if valid else 400)
+        )
+    assert calls == [data]
+    assert len(service.works) == (1 if valid else 0)
+    assert len(service.jobs) == (2 if valid else 0)
 
 
 def test_queue_bound_and_clear(service):
@@ -382,6 +518,41 @@ def test_alpha_and_color_roundtrip():
         decode_image(b"broken")
 
 
+@pytest.mark.parametrize("channels", [1, 3, 4])
+def test_encode_matches_clipping_and_round_to_even(channels):
+    values = np.arange(255, dtype=np.float32) + 0.5
+    values /= 255
+    boundaries = np.concatenate(
+        [values, np.nextafter(values, -np.inf), np.nextafter(values, np.inf)]
+    )
+    image = np.tile(boundaries.reshape(15, 51, 1), (1, 1, channels))
+    for sample in (image, image * 2 - 0.25, image.astype(np.float64), image[::-1]):
+        expected = np.rint(np.clip(sample, 0, 1) * 255).astype(np.uint8)
+        sample.setflags(write=False)
+        assert encode_image(sample) == cv2.imencode(".png", expected)[1].tobytes()
+    for value in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="finite"):
+            encode_image(np.full((1, 2, channels), value, np.float32))
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+def test_grayscale_strip_boundaries_preserve_tolerance_and_ignore_alpha(channels):
+    from packages.chaiNNer_standard.image_utility.miscellaneous.is_grayscale import (
+        is_grayscale_node,
+    )
+
+    image = np.full((287, 1024, channels), 128 / 255, np.float32)
+    if channels == 4:
+        image[:, :, 3] = 0
+    image[-1, -1, 1] = 108 / 255
+    image[-1, -1, 2] = 148 / 255
+    assert is_grayscale_node(image, 20)
+    assert not is_grayscale_node(image, 19)
+    image[0, 0, 2] = 149 / 255
+    assert not is_grayscale_node(image, 20)
+    assert is_grayscale_node(image[:, :, 0])
+
+
 @pytest.mark.parametrize("kind", ["rgb", "rotated", "palette", "grayscale"])
 def test_queued_pixels_match_oriented_graph_input(service, kind):
     # The corners distinguish rotations and RGB/BGR, and alpha is not premultiplied.
@@ -460,6 +631,40 @@ def test_native_png_lookup_rejects_changed_layout_and_color_metadata():
     assert get_native_png(image) is None
 
 
+def test_native_result_checks_size_color_and_checksums():
+    png = image_bytes()
+    assert NativePng.from_worker(png, 13, 9) == NativePng(13, 9, png)
+    assert NativePng.from_worker(png, 9, 13) is None
+    assert NativePng.from_worker(png[:-5], 13, 9) is None
+    assert NativePng.from_worker(png_with_chunk(png, b"tRNS", bytes(6)), 13, 9) is None
+    for index in (31, png.index(b"IDAT") + 4, len(png) - 1):
+        damaged = bytearray(png)
+        damaged[index] ^= 1
+        assert NativePng.from_worker(bytes(damaged), 13, 9) is None
+
+
+def test_encoded_return_uses_the_same_metadata_cache_and_delivery(service, monkeypatch):
+    model = importlib.import_module(
+        "packages.chaiNNer_standard.image.opencomic.opencomic_ai"
+    )
+    sender = importlib.import_module("packages.chaiNNer_standard.image.io.return_image")
+    data = image_bytes()
+    job = upload(service, data).json()["id"]
+    pixels, request_id = service.next_image()
+    png = NativePng.from_worker(data, 13, 9)
+    output = model.OpenComicOutput()
+    assert output.get_broadcast_data(png) == output.get_broadcast_data(pixels)
+    assert output.get_broadcast_type(png) == output.get_broadcast_type(pixels)
+    assert sender.ReturnImageInput().enforce(output.enforce(png)) is png
+    monkeypatch.setattr(
+        "nodes.impl.comicread.encode_image", Mock(side_effect=AssertionError)
+    )
+    sender.return_image_node(png, request_id)
+    assert api(service, f"/jobs/{job}/result").content == data
+    assert api(service, f"/jobs/{job}", "DELETE").ok
+    assert upload(service, data).json()["cached"]
+
+
 def test_stream_timing_is_bounded():
     timer = _IterationTimer(ProgressController(), streaming=True)
     for _ in range(1000):
@@ -482,7 +687,7 @@ def service_chain(tmp_path, monkeypatch):
     chain = parse_json(
         [
             {
-                "id": "receive",
+                "id": NodeId("receive"),
                 "schemaId": "chainner:image:receive_image",
                 "nodeType": "generator",
                 "parent": None,
@@ -492,12 +697,12 @@ def service_chain(tmp_path, monkeypatch):
                 ],
             },
             {
-                "id": "return",
+                "id": NodeId("return"),
                 "schemaId": "chainner:image:return_image",
                 "nodeType": "regularNode",
                 "parent": None,
                 "inputs": [
-                    {"type": "edge", "id": "receive", "index": index}
+                    {"type": "edge", "id": NodeId("receive"), "index": index}
                     for index in (0, 1)
                 ],
             },
@@ -544,11 +749,7 @@ async def test_executor_wait_pause_stop_and_port_release(
         executor.pause()
 
         # Pausing must not hold the service lock or block status requests.
-        class Address:
-            pass
-
-        address = Address()
-        address.port = port
+        address = SimpleNamespace(port=port)
         response = await asyncio.to_thread(api, address, "/status")
         assert response.json()["paused"] is True
         executor.resume()
@@ -558,7 +759,8 @@ async def test_executor_wait_pause_stop_and_port_release(
             if state.json()["state"] == "ready":
                 break
             await asyncio.sleep(0.02)
-        assert state.json()["state"] == "ready"
+        else:
+            pytest.fail("The submitted image did not reach Return Image.")
         assert factory.call_count == 1
         executor.kill()
         with pytest.raises(Aborted):
@@ -597,11 +799,7 @@ async def test_downstream_failure_closes_listener(service_chain, tmp_path, monke
         try:
             await wait_until_listening(port)
 
-            class Address:
-                pass
-
-            address = Address()
-            address.port = port
+            address = SimpleNamespace(port=port)
             await asyncio.to_thread(upload, address)
             with pytest.raises(Exception, match="simulated inference failure"):
                 await asyncio.wait_for(task, 3)
@@ -614,6 +812,43 @@ async def test_downstream_failure_closes_listener(service_chain, tmp_path, monke
             executor.kill()
             if not task.done():
                 await asyncio.gather(task, return_exceptions=True)
+
+
+def test_only_exclusive_direct_or_conditional_outputs_stay_encoded(
+    service_chain, monkeypatch
+):
+    chain, _, sender = service_chain
+    chain.remove_edge(chain.edge_to("return", 0))
+
+    def node(name, schema):
+        data = replace(chain.nodes["return"].data, schema_id=schema, side_effects=False)
+        monkeypatch.setitem(registry.nodes, schema, (data, sender.io_group))
+        chain.add_node(FunctionNode(NodeId(name), schema))
+
+    def connect(source, target, slot=0):
+        chain.add_edge(
+            Edge(EdgeSource(source, OutputId(0)), EdgeTarget(target, InputId(slot)))
+        )
+
+    node("model", "chainner:image:opencomic_ai")
+    node("condition", "chainner:utility:conditional")
+    node("edit", "test:edit")
+    connect("receive", "model")
+    connect("model", "return")
+    assert png_return_nodes(chain) == {"model"}
+    chain.remove_edge(chain.edge_to("return", 0))
+    connect("model", "condition", 1)
+    connect("receive", "condition", 2)
+    connect("condition", "return")
+    assert png_return_nodes(chain) == {"model"}
+    connect("condition", "edit")
+    assert not png_return_nodes(chain)
+    chain.remove_edge(chain.edge_to("edit", 0))
+    connect("model", "edit")
+    assert not png_return_nodes(chain)
+    chain.remove_edge(chain.edge_to("condition", 1))
+    connect("edit", "condition", 1)
+    assert not png_return_nodes(chain)
 
 
 def test_workflow_identity_and_missing_return(service_chain):

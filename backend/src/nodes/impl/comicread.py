@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -21,7 +22,8 @@ from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
-from typing import BinaryIO
+from socketserver import TCPServer
+from typing import BinaryIO, cast
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
@@ -30,17 +32,17 @@ from PIL import Image, ImageOps
 
 from api import NodeContext
 from nodes.impl.image_utils import normalize
-from nodes.impl.native_png import get_native_png
+from nodes.impl.native_png import MAX_RESULT, NativePng, get_native_png
 
 PROTOCOL_VERSION = 1
 MAX_UPLOAD = 64 * 1024**2
 MAX_PIXELS = 40_000_000
-MAX_RESULT = 256 * 1024**2
 MAX_QUEUE = 8
 VISIBLE_QUEUE_RESERVE = 2
 MAX_JOBS = 128
 STATE_WAIT_SECONDS = 2.0
 RESULT_MEMORY_LIMIT = 128 * 1024**2
+MAX_CACHE_TICKETS = 2048
 JOB_TTL = 600
 _SERVICES: dict[str, ImageService] = {}
 _SERVICES_LOCK = threading.Lock()
@@ -66,7 +68,11 @@ class BridgeServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # Both listeners bind literal IPv4 addresses. HTTPServer's reverse
+        # DNS lookup can stall startup for a LAN address without a PTR record.
+        TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
 
 
 def lan_interface(value: str) -> IPv4Interface:
@@ -85,7 +91,7 @@ class LanServer(BridgeServer):
         self.network = interface.network
         super().__init__((str(interface.ip), port), handler)
 
-    def verify_request(self, request: socket.socket, client_address: tuple[str, int]):
+    def verify_request(self, request: object, client_address: tuple[str, int]):
         return IPv4Address(client_address[0]) in self.network
 
 
@@ -122,11 +128,14 @@ def decode_image(data: bytes) -> np.ndarray:
 
 
 def encode_image(image: np.ndarray) -> bytes:
-    if not np.isfinite(image).all():
+    low, high = image.min(), image.max()
+    if not np.isfinite(low) or not np.isfinite(high):
         raise ValueError("Image contains non-finite values.")
-    success, encoded = cv2.imencode(
-        ".png", np.rint(np.clip(image, 0, 1) * 255).astype(np.uint8)
-    )
+    if image.dtype == np.float32 and low >= 0 and high <= 1:
+        pixels = cv2.convertScaleAbs(image, alpha=255)
+    else:
+        pixels = np.rint(np.clip(image, 0, 1) * 255).astype(np.uint8)
+    success, encoded = cv2.imencode(".png", pixels)
     if not success or encoded.nbytes > MAX_RESULT:
         raise ValueError("Could not encode result, or PNG exceeds 256 MiB.")
     return encoded.tobytes()
@@ -142,6 +151,9 @@ class ImageCache:
         self.lock = threading.RLock()
         self.last_touch = 0
         self.entries: OrderedDict[Path, int] = OrderedDict()
+        # Only the service that accepted the bytes can issue a read ticket.
+        # Never accept a caller-supplied file name or workflow digest.
+        self.tickets: OrderedDict[str, str] = OrderedDict()
         self.total_size = 0
         self._reindex()
         self._evict()
@@ -220,8 +232,30 @@ class ImageCache:
             finally:
                 temporary.unlink(missing_ok=True)
 
+    def issue_ticket(self, key: str) -> str | None:
+        with self.lock:
+            if self.directory / f"{key}.png" not in self.entries:
+                return None
+            ticket = uuid.uuid4().hex
+            self.tickets[ticket] = key
+            if len(self.tickets) > MAX_CACHE_TICKETS:
+                self.tickets.popitem(last=False)
+            return ticket
+
+    def redeem(self, ticket: str) -> bytes:
+        with self.lock:
+            key = self.tickets.get(ticket)
+            if key is not None:
+                data = self.get(key)
+                if data is not None:
+                    self.tickets.move_to_end(ticket)
+                    return data
+                del self.tickets[ticket]
+            raise BridgeError("Cached result is no longer available.", 404)
+
     def clear(self):
         with self.lock:
+            self.tickets.clear()
             self._reindex()
             for path in list(self.entries):
                 path.unlink(missing_ok=True)
@@ -239,6 +273,12 @@ class Work:
     spill: BinaryIO | None = None
     error: str | None = None
     cached: bool = False
+    cache_ticket: str | None = None
+    input_error_status: int = 0
+
+    @property
+    def decoding(self) -> bool:
+        return self.state == "queued" and self.image is None
 
 
 @dataclass
@@ -280,6 +320,10 @@ class ImageService:
         self.active: Work | None = None
         self.slots = threading.BoundedSemaphore(12)
         self.state_waiters = threading.BoundedSemaphore(4)
+        # Leave one decode slot free for visible pages. Even a single decoded
+        # 40 MP source can require several large intermediate buffers.
+        self.decode_slots = threading.BoundedSemaphore(2)
+        self.preload_decode = threading.Lock()
         local = BridgeServer(("127.0.0.1", port), self._handler())
         self.port = local.server_address[1]
         self.servers = [local]
@@ -336,7 +380,8 @@ class ImageService:
             except BaseException:
                 spill.close()
                 raise
-            work.spill = spill
+            # TemporaryFile on Windows delegates file operations to a wrapper.
+            work.spill = cast(BinaryIO, spill)
             work.result = None
             size -= len(data)
 
@@ -346,6 +391,26 @@ class ImageService:
                 work.spill.close()
         self.works.clear()
         self.jobs.clear()
+
+    def _submitted(self, job: Job) -> dict:
+        # A simultaneous upload of the same content joins the reservation but
+        # must see the same validation outcome as the first subscriber.
+        work = job.work
+        if work.decoding:
+            self.condition.wait_for(
+                lambda: self.closed
+                or self.jobs.get(job.id) is not job
+                or not work.decoding
+            )
+        if self.closed:
+            raise BridgeError("Service stopped.", 503)
+        if job.cancelled:
+            raise BridgeError("Request already cancelled.", 409)
+        if work.input_error_status:
+            raise BridgeError(work.error or "Invalid image.", work.input_error_status)
+        if self.jobs.get(job.id) is not job:
+            raise BridgeError("Job not found or expired.", 404)
+        return self.job_state(job)
 
     def submit(self, data: bytes, identifier: str, priority: int) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_-]{20,80}", identifier):
@@ -367,10 +432,11 @@ class ImageService:
                     raise BridgeError(
                         "request_id already belongs to another image.", 409
                     )
-                return self.job_state(job)
+                return self._submitted(job)
             if len(self.jobs) >= MAX_JOBS:
                 raise BridgeError("Too many live requests. Cancel unused jobs.", 429)
             work = self.works.get(key)
+            decode = False
             if work is None:
                 cached = self.cache.get(key)
                 queue_limit = MAX_QUEUE - (VISIBLE_QUEUE_RESERVE if priority > 0 else 0)
@@ -380,11 +446,11 @@ class ImageService:
                     >= queue_limit
                 ):
                     raise BridgeError("Queue is full.", 429)
-                image = None if cached is not None else _decode_pixels(data)
+                decode = cached is None
                 self.sequence += 1
                 work = Work(
                     key,
-                    image,
+                    None,
                     self.sequence,
                     state="ready" if cached is not None else "queued",
                     result=cached,
@@ -392,19 +458,55 @@ class ImageService:
                 )
                 self.works[key] = work
                 if cached is not None:
+                    work.cache_ticket = self.cache.issue_ticket(key)
                     self._bound_results()
             job = Job(identifier, work, max(0, priority))
             self.jobs[identifier] = job
+            if not decode:
+                if work.state == "queued":
+                    self.condition.notify_all()
+                return self._submitted(job)
+
+        # The queue slot and FIFO position are already reserved. Decode outside
+        # the scheduler lock so results, promotions and cancellations can pass.
+        try:
+            with (
+                self.preload_decode if priority > 0 else nullcontext(),
+                self.decode_slots,
+            ):
+                with self.condition:
+                    if self.closed:
+                        raise BridgeError("Service stopped.", 503)
+                    if self.works.get(key) is not work:
+                        raise BridgeError("Request already cancelled.", 409)
+                image = _decode_pixels(data)
+        except BridgeError as error:
+            with self.condition:
+                work.state, work.error = "failed", str(error)
+                work.input_error_status = error.status
+                if self.works.get(key) is work:
+                    del self.works[key]
+                    for name, subscriber in list(self.jobs.items()):
+                        if subscriber.work is work:
+                            del self.jobs[name]
+                self.condition.notify_all()
+            raise
+        with self.condition:
+            if not self.closed and self.works.get(key) is work:
+                work.image = image
             self.condition.notify_all()
-            return self.job_state(job)
+            return self._submitted(job)
 
     def job_state(self, job: Job) -> dict:
-        return {
+        state = {
             "id": job.id,
             "state": "cancelled" if job.cancelled else job.work.state,
             "cached": job.work.cached,
             "error": job.work.error,
         }
+        if not job.cancelled and job.work.cache_ticket is not None:
+            state["cache_ticket"] = job.work.cache_ticket
+        return state
 
     def get_job(self, identifier: str) -> Job:
         job = self.jobs.get(identifier)
@@ -449,6 +551,9 @@ class ImageService:
                     continue
                 job = min(candidates, key=lambda value: value[:2])[2]
                 work = job.work
+                if work.decoding:
+                    self.condition.wait(0.1)
+                    continue
                 work.state = "processing"
                 self.active = work
                 assert work.image is not None
@@ -458,18 +563,22 @@ class ImageService:
             return normalize(image), f"{self.id}:{work.key}"
         raise RuntimeError("Image service stopped.")
 
-    def complete(self, key: str, image: np.ndarray):
-        native = get_native_png(image)
-        data = (
-            native
-            if native is not None and len(native) <= MAX_RESULT
-            else encode_image(image)
-        )
+    def complete(self, key: str, image: np.ndarray | NativePng):
+        if isinstance(image, NativePng):
+            data = image.data
+        else:
+            native = get_native_png(image)
+            data = (
+                native
+                if native is not None and len(native) <= MAX_RESULT
+                else encode_image(image)
+            )
         with self.condition:
             work = self.active
             if self.closed or work is None or work.key != key:
                 raise ValueError("Request does not belong to the active image.")
             self.cache.put(key, data)
+            work.cache_ticket = self.cache.issue_ticket(key)
             work.result = data
             self._bound_results()
             work.state = "ready"
@@ -553,7 +662,8 @@ class ImageService:
             def _dispatch(self):
                 if lan:
                     # Require the literal IP even when a page can change its DNS.
-                    address, port = self.server.server_address
+                    assert isinstance(self.server, LanServer)
+                    address, port = self.server.server_name, self.server.server_port
                     origin = self.headers.get("Origin")
                     if self.headers.get("Host") != f"{address}:{port}" or (
                         origin and not _EXTENSION_ORIGIN.fullmatch(origin)
@@ -584,6 +694,10 @@ class ImageService:
                             "cache_limit": service.cache.limit,
                         }
                     self._reply(200, state)
+                    return
+                cached = re.fullmatch(r"/v1/cache/([a-f0-9]{32})", route)
+                if cached and self.command == "GET":
+                    self._reply(200, service.cache.redeem(cached[1]))
                     return
                 if route == "/v1/cache" and self.command == "DELETE":
                     if lan:
@@ -657,6 +771,17 @@ class ImageService:
                         wait_while = params.get("wait_while", [""])[0]
                         self._reply(200, service.query_job(match[1], wait_while))
                         return
+                    if (not match[2] and self.command == "PATCH") or (
+                        match[2] == "/priority" and self.command == "POST"
+                    ):
+                        priority = max(0, int(json.loads(self._body())["priority"]))
+                        with service.condition:
+                            job = service.get_job(match[1])
+                            job.priority = priority
+                            result: bytes | dict = service.job_state(job)
+                            service.condition.notify_all()
+                        self._reply(200, result)
+                        return
                     with service.condition:
                         job = service.get_job(match[1])
                         if match[2] == "/result" and self.command == "GET":
@@ -664,17 +789,10 @@ class ImageService:
                                 raise BridgeError("Result is not available.", 409)
                             if job.work.spill is not None:
                                 job.work.spill.seek(0)
-                                result: bytes | dict = job.work.spill.read()
+                                result = job.work.spill.read()
                             else:
                                 assert job.work.result is not None
                                 result = job.work.result
-                        elif (not match[2] and self.command == "PATCH") or (
-                            match[2] == "/priority" and self.command == "POST"
-                        ):
-                            job.priority = max(
-                                0, int(json.loads(self._body())["priority"])
-                            )
-                            result = service.job_state(job)
                         else:
                             raise BridgeError("Unknown endpoint.", 404)
                     self._reply(200, result)
@@ -704,7 +822,7 @@ class ImageService:
         return Handler
 
 
-def return_image(image: np.ndarray, request_id: str):
+def return_image(image: np.ndarray | NativePng, request_id: str):
     service_id, separator, key = request_id.partition(":")
     with _SERVICES_LOCK:
         service = _SERVICES.get(service_id)

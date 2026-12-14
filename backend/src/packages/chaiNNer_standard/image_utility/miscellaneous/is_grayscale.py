@@ -33,7 +33,13 @@ def is_grayscale_node(img: np.ndarray, tolerance: int = 0) -> bool:
     # more than 1/255 in float32.
     threshold = tolerance / 255.0 + 1e-6
 
-    diff_rg = np.abs(img[:, :, 0] - img[:, :, 1])
-    diff_rb = np.abs(img[:, :, 0] - img[:, :, 2])
-
-    return bool(np.all(diff_rg <= threshold) and np.all(diff_rb <= threshold))
+    # Bound the working set and stop at the first color strip. Keep the
+    # original comparison against channel zero, including near the threshold.
+    rows = max(1, 131072 // max(1, img.shape[1]))
+    for y in range(0, img.shape[0], rows):
+        strip = img[y : y + rows]
+        for channel in (1, 2):
+            diff = strip[:, :, 0] - strip[:, :, channel]
+            if not np.all(np.abs(diff, out=diff) <= threshold):
+                return False
+    return True

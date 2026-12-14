@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -60,6 +62,34 @@ class TestResult:
 
 class TestLazy:
     """Tests for the Lazy class."""
+
+    @pytest.mark.asyncio
+    async def test_worker_only_schedules_the_selected_input(self):
+        loop = asyncio.get_running_loop()
+
+        async def on_loop():
+            assert asyncio.get_running_loop() is loop
+            return 42
+
+        factory = Mock(side_effect=on_loop)
+        unused = Lazy.from_coroutine(factory, loop)
+        selected = Lazy.from_coroutine(factory, loop)
+        factory.assert_not_called()
+        assert (
+            await asyncio.wait_for(asyncio.to_thread(lambda: selected.value), 2) == 42
+        )
+        assert selected.value == 42 and not unused.has_value
+        factory.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_worker_propagates_coroutine_failure(self):
+        async def fail():
+            raise ValueError("node failed")
+
+        selected = Lazy.from_coroutine(fail(), asyncio.get_running_loop())
+        with pytest.raises(ValueError, match="node failed"):
+            await asyncio.wait_for(asyncio.to_thread(lambda: selected.value), 2)
+        assert selected.has_error
 
     def test_lazy_creation(self):
         """Test creating a Lazy instance."""

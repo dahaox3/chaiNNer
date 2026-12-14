@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "command.h"
 #include "pipeline.h"
+#include "pipelinecache.h"
 #include "rgb-png.h"
 #include "fused-block.h"
 #include "channel-norm.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -120,12 +122,15 @@ public:
         }
     };
     const ncnn::VulkanDevice* gpu;
+    // The four networks share many of the same specialized compute pipelines.
+    // Device outlives every Stage, including the last extractor.
+    ncnn::PipelineCache pipelines;
     ncnn::Option options;
     ncnn::VkMat dummy;
     std::optional<SpatialKernels> kernels;
     ncnn::Pipeline gather, scatter, maskChannel, histogram, components;
     Device(const ncnn::VulkanDevice* device, bool separateStages)
-        : gpu(device), gather(device), scatter(device), maskChannel(device), histogram(device), components(device) {
+        : gpu(device), pipelines(device), gather(device), scatter(device), maskChannel(device), histogram(device), components(device) {
         require(gpu->info.support_fp16_storage() && gpu->info.support_int8_storage(),
                 "GPU does not support the required storage formats");
         gather.set_optimal_local_size_xyz(16, 16, 1);
@@ -271,6 +276,7 @@ public:
                 scale >= 1 && scale <= 4, "unsupported stage dimensions");
         auto& opt = net.opt;
         opt.use_vulkan_compute = true;
+        opt.pipeline_cache = &device.pipelines;
         opt.use_fp16_packed = true;
         opt.use_fp16_storage = true;
         opt.use_fp16_arithmetic = false;
@@ -286,8 +292,13 @@ public:
         require(net.register_custom_layer("Slice", [](void*) -> ncnn::Layer* { return new ChannelSlice; }) == 0,
                 "could not register Vulkan channel slices");
 #endif
+        // Preparing many small weight tensors costs more with an OpenMP
+        // barrier per layer. Restore the normal thread count for inference.
+        const int threads = opt.num_threads;
+        opt.num_threads = 1;
         require(net.load_param((base + L".param").c_str()) == 0 &&
                 net.load_model((base + L".bin").c_str()) == 0, "could not load OpenComic weights");
+        opt.num_threads = threads;
         require(net.opt.use_vulkan_compute && net.opt.use_fp16_storage, "unsupported network precision");
         if (device.kernels) {
             device.kernels->blocks.connect(net);
@@ -356,6 +367,41 @@ public:
     }
 };
 
+// Optional, per-installation shader cache. NCNN validates the device, driver,
+// shader sources and checksums before using any cached Vulkan data.
+constexpr size_t maxCacheBytes = 32 * 1024 * 1024;
+
+static Path pipelineCachePath() {
+    wchar_t path[MAX_PATH];
+    const auto length = GetEnvironmentVariableW(L"CHAINNER_OPENCOMIC_PIPELINE_CACHE", path, MAX_PATH);
+    return length && length < MAX_PATH ? Path(path) : Path();
+}
+
+static std::vector<unsigned char> restorePipelines(ncnn::PipelineCache& cache, const Path& file) {
+    if (file.empty()) return {};
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec || !size || size > maxCacheBytes) return {};
+    std::vector<unsigned char> data(size);
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream.read(reinterpret_cast<char*>(data.data()), size) || cache.load_cache(data) != 0) return {};
+    return data;
+}
+
+static void savePipelines(ncnn::PipelineCache& cache, const Path& file, const Path& scratch,
+                          std::vector<unsigned char> previous) {
+    if (file.empty()) return;
+    std::vector<unsigned char> data;
+    if (cache.save_cache(data) != 0 || data.empty() || data.size() > maxCacheBytes || data == previous) return;
+    // Each helper gets a private directory on the cache volume. Only publish a
+    // complete file. A competing writer or read-only cache must not stop a page.
+    const auto temp = scratch / L"pipelines.tmp";
+    std::ofstream stream(temp, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+    stream.close();
+    if (stream) MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 static void run(int argc, wchar_t** argv) {
     const bool combined = argc == 7 && std::wstring_view(argv[2]) == L"--combined";
     require(combined || argc == 18, "expected one combined model or four halftone stages");
@@ -368,11 +414,14 @@ static void run(int argc, wchar_t** argv) {
     PngIO images;
     std::array<std::unique_ptr<Stage>, 4> stages;
     const int stageCount = combined ? 1 : 4;
+    const Path cacheFile = pipelineCachePath();
+    auto previous = restorePipelines(dev.pipelines, cacheFile);
     for (int i = 0; i < stageCount; i++) {
         wchar_t** config = argv + (combined ? 3 : 2) + i*4;
         stages[i] = std::make_unique<Stage>(dev, config[0], std::stoi(config[1]),
                                             std::stoi(config[2]), std::stoi(config[3]));
     }
+    savePipelines(dev.pipelines, cacheFile, Path(argv[1]), std::move(previous));
     std::cout << (combined ? "ready combined" : "ready gpu-mask") << std::endl;
     std::string source, dest;
     while (std::getline(std::cin, source)) {
