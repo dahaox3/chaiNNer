@@ -46,22 +46,14 @@ compile_shader(scatter scatter)
 compile_shader(scatter mask -DOPENCOMIC_MASK=1)
 compile_shader(mask-histogram histogram)
 compile_shader(mask-components components)
-compile_shader(fused-block gate)
-compile_shader(fused-block residual -DRESIDUAL=1)
-compile_shader(winograd-input winograd-input)
 set(shader_headers
     "${CMAKE_CURRENT_BINARY_DIR}/gather.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/scatter.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/mask.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/histogram.spv.h"
     "${CMAKE_CURRENT_BINARY_DIR}/components.spv.h")
-set(block_headers "${CMAKE_CURRENT_BINARY_DIR}/gate.spv.h" "${CMAKE_CURRENT_BINARY_DIR}/residual.spv.h")
-set(winograd_header "${CMAKE_CURRENT_BINARY_DIR}/winograd-input.spv.h")
-add_executable(opencomic-halftone halftone.cpp rgb-png.cpp fused-block.cpp padded-convolution.cpp
-    ${shader_headers} ${block_headers} ${winograd_header})
+add_executable(opencomic-halftone halftone.cpp rgb-png.cpp ${shader_headers})
 set_source_files_properties(halftone.cpp PROPERTIES OBJECT_DEPENDS "${shader_headers}")
-set_source_files_properties(fused-block.cpp PROPERTIES OBJECT_DEPENDS "${block_headers}")
-set_source_files_properties(padded-convolution.cpp PROPERTIES OBJECT_DEPENDS "${winograd_header}")
 target_compile_features(opencomic-halftone PRIVATE cxx_std_17)
 target_compile_options(opencomic-halftone PRIVATE /utf-8 /EHsc)
 target_compile_definitions(opencomic-halftone PRIVATE NOMINMAX)
